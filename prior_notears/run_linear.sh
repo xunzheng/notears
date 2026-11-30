@@ -48,14 +48,14 @@ wait_for_one() {
 
 NODE_COUNTS=(10 20 30 40 50)
 EPSILONS=(0.05)
-LAMBDA1_VALUES=(0.05)
+LAMBDA1_VALUES=(0.1)
 # TAU_SETTINGS=(1.0 3.0 10.0 15.0) #"1.0 0.5" "1.0 0.0"
-NOISE_TYPES=(gumbel)
+NOISE_TYPES=(gauss)
 PRIOR_TYPES=(
     # forbid_edge_pairs
     # forbid_path_pairs
     # forbid_trek_pairs
-    exist_edge_pairs
+    # exist_edge_pairs
     exist_path_pairs
     # exist_trek_pairs
     # mix
@@ -117,6 +117,7 @@ for seed in {0..9}; do
                                         --prior_type "${prior_type}" \
                                         --prior_rate "${prior_rate}" \
                                         --epsilon "${epsilon}" \
+                                        --loss_type l2 \
                                         --lambda1 "${lambda1}" \
                                         > "${log_file}" 2>&1
 

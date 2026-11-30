@@ -6,9 +6,6 @@ import torch
 import networkx as nx
 from causallearn.graph.Dag import Dag
 from causallearn.graph.GraphNode import GraphNode
-from causallearn.graph.AdjacencyConfusion import AdjacencyConfusion
-from causallearn.graph.ArrowConfusion import ArrowConfusion
-from causallearn.graph.SHD import SHD
 from causallearn.utils.DAG2CPDAG import dag2cpdag
 
 
@@ -651,22 +648,90 @@ def count_accuracy(B_true, B_est):
     return {'fdr': fdr, 'tpr': tpr, 'fpr': fpr, 'f1': f1, 'shd': shd, 'nnz': pred_size}
 
 
-def count_MEC_accuracy(B_true, B_est):
+def _shd_to_prior_constrained_mec(B_true, B_est, prior_knowledge, true_cpdag, nodes):
+    """Find the exact minimum SHD over prior-compatible extensions of a CPDAG."""
+    total_priors = sum(len(pairs) for pairs in prior_knowledge.values())
+
+    def satisfies_prior(B):
+        satisfied, _ = evaluate_prior_knowledge(B, prior_knowledge)
+        return satisfied == total_priors
+
+    skeleton = (B_true != 0) | (B_true.T != 0)
+    est_skeleton = (B_est != 0) | (B_est.T != 0)
+    skeleton_cost = np.count_nonzero(np.triu(skeleton != est_skeleton, k=1))
+    best = np.inf
+    if satisfies_prior(B_true):
+        best = skeleton_cost + np.count_nonzero(B_true & B_est.T)
+        if best == skeleton_cost:
+            return {"shd_p": int(best)}
+
+    # Compelled directions preserve every collider of the true DAG. Free
+    # directions can be added provided they create neither a cycle nor a new
+    # unshielded collider.
+    graph = nx.DiGraph()
+    graph.add_nodes_from(range(len(nodes)))
+    free_edges = []
+    orientation_cost = 0
+    for i, j in zip(*np.nonzero(B_true)):
+        if true_cpdag.is_undirected_from_to(nodes[i], nodes[j]):
+            if B_est[j, i]:
+                i, j = j, i
+            free_edges.append((i, j))
+        else:
+            graph.add_edge(i, j)
+            orientation_cost += int(B_est[j, i])
+
+    # Decide edges shared with the estimate first so their costs can prune
+    # branches before exploring orientations that leave SHD unchanged.
+    free_edges.sort(key=lambda edge: not est_skeleton[edge])
+
+    def search(offset, cost):
+        nonlocal best
+        if cost >= best:
+            return
+        if offset == len(free_edges):
+            candidate = nx.to_numpy_array(graph, nodelist=range(len(nodes)), dtype=bool)
+            if satisfies_prior(candidate):
+                best = cost
+            return
+
+        i, j = free_edges[offset]
+        for source, target in ((i, j), (j, i)):
+            next_cost = cost + int(B_est[target, source])
+            if next_cost >= best or nx.has_path(graph, target, source):
+                continue
+            if any(not skeleton[source, parent] for parent in graph.predecessors(target)):
+                continue
+            graph.add_edge(source, target)
+            search(offset + 1, next_cost)
+            graph.remove_edge(source, target)
+
+    search(0, skeleton_cost + orientation_cost)
+    if not np.isfinite(best):
+        raise ValueError("No DAG in the true Markov equivalence class satisfies prior_knowledge")
+    return {"shd_p": int(best)}
+
+
+def count_MEC_accuracy(B_true, B_est, prior_knowledge=None):
     """
-    Compute SHD-CPDAG, adjacency F1, and arrowhead F1.
+    Compute SHD to the prior-constrained true MEC.
 
     Parameters
     ----------
     B_true, B_est : array-like, shape (d, d)
         Binary DAG adjacency matrices.
+        Insertions, deletions and reversals each cost one edit.
         B[i, j] = 1 represents i -> j.
         Both matrices must use the same node ordering.
+    prior_knowledge : dict or None
+        Prior constraints accepted by evaluate_prior_knowledge. The actual
+        estimated DAG is scored even if it violates the priors. None uses
+        the full true MEC.
 
     Returns
     -------
     dict
-        Evaluation metrics computed between the two CPDAGs.
-        F1 is NaN if both positive sets are empty.
+        {"shd_p": minimum SHD}.
     """
     B_true = np.asarray(B_true)
     B_est = np.asarray(B_est)
@@ -681,7 +746,7 @@ def count_MEC_accuracy(B_true, B_est):
     if B_true.shape[0] == 0:
         raise ValueError("Input matrices should not be empty")
 
-    # Validate binary values and acyclicity.
+    # Validate both inputs before comparing their structures.
     for name, B in (("B_true", B_true), ("B_est", B_est)):
         if not ((B == 0) | (B == 1)).all():
             raise ValueError(f"{name} should take values in {{0, 1}}")
@@ -690,40 +755,17 @@ def count_MEC_accuracy(B_true, B_est):
         if not nx.is_directed_acyclic_graph(graph):
             raise ValueError(f"{name} should be a DAG")
 
-    # Convert both DAGs to CPDAGs.
-    def to_cpdag(B):
-        nodes = [GraphNode(f"X{i}") for i in range(B.shape[0])]
-        dag = Dag(nodes)
+    nodes = [GraphNode(f"X{i}") for i in range(B_true.shape[0])]
+    dag = Dag(nodes)
+    for i, j in zip(*np.nonzero(B_true)):
+        dag.add_directed_edge(nodes[int(i)], nodes[int(j)])
 
-        for i, j in zip(*np.nonzero(B)):
-            dag.add_directed_edge(nodes[int(i)], nodes[int(j)])
+    return _shd_to_prior_constrained_mec(
+        B_true.astype(bool), B_est.astype(bool),
+        {} if prior_knowledge is None else prior_knowledge,
+        dag2cpdag(dag), nodes,
+    )
 
-        return dag2cpdag(dag)
-
-    true_cpdag = to_cpdag(B_true)
-    est_cpdag = to_cpdag(B_est)
-
-    # Compute adjacency and arrowhead confusion counts.
-    adj = AdjacencyConfusion(true_cpdag, est_cpdag)
-    arrow = ArrowConfusion(true_cpdag, est_cpdag)
-
-    def f1(tp, fp, fn):
-        denominator = 2 * tp + fp + fn
-        return float(2 * tp / denominator) if denominator else float("nan")
-
-    return {
-        "shd_cpdag": int(SHD(true_cpdag, est_cpdag).get_shd()),
-        "adjacency_f1": f1(
-            adj.get_adj_tp(),
-            adj.get_adj_fp(),
-            adj.get_adj_fn(),
-        ),
-        "arrowhead_f1": f1(
-            arrow.get_arrows_tp(),
-            arrow.get_arrows_fp(),
-            arrow.get_arrows_fn(),
-        ),
-    }
 
 def evaluate_prior_knowledge(B_est, prior_knowledge):
     """Return (number_satisfied, percentage_satisfied).

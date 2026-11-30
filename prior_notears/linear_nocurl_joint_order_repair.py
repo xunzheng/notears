@@ -178,8 +178,13 @@ def _forbid_paths(W, path_pairs, coefficient=None):
     return values, grad_W.reshape(-1)
 
 
-def _exist_paths(W, w_thres, path_pairs, coefficient=None, sharpness=50.0):
-    """Return path values and their coefficient-weighted gradient."""
+def _exist_paths(W, w_thres, path_pairs, coefficient=None, sharpness=50.0,
+                 nofloor=False):
+    """Return path values and their coefficient-weighted gradient.
+
+    nofloor=True shifts A by softplus(-w_thres**2) so that A(W=0) = 0 and
+    absent edges cannot accumulate into path values through expm.
+    """
     W = np.asarray(W, dtype=float)
     if coefficient is not None:
         coefficient = np.asarray(coefficient, dtype=float)
@@ -194,6 +199,8 @@ def _exist_paths(W, w_thres, path_pairs, coefficient=None, sharpness=50.0):
 
     X = W * W - w_thres * w_thres
     A = softplus(X, sharpness)
+    if nofloor:
+        A = A - softplus(-w_thres * w_thres, sharpness)
     E = slin.expm(A)
 
     values = np.array([E[i, j] for i, j in path_pairs])
@@ -446,13 +453,14 @@ def notears_linear(
     X, reachability_matrix, lambda1, loss_type, tau, prior_knowledge=None,
     w_threshold=0.3, sharpness=50.0, epsilon=1e-1, compare=False,
     op="soft", max_iter=100, h_tol=1e-8, rho_max=1e16,
-    *, return_potentials=False, return_unthresholded=False,
+    *, return_potentials=False, return_unthresholded=False, repair_order=True,
+    W_init=None,
 ):
     """Fit a DAG and return (thresholded W, convergence flag).
 
     reachability_matrix[i, j] is 1 if node i can reach node j by a directed
     path, with rows and columns in X's column order. Its DAG-NoCurl
-    projection is repaired using edge- and path-existence priors to initialize phi.
+    projection initializes phi, with edge- and path-existence repairs by default.
     Hard mode unfreezes phi at the first
     proposed penalty increase. Soft mode holds phi fixed.
     The prior penalties use the same zero-based node pairs as linear.py.
@@ -460,6 +468,7 @@ def notears_linear(
     with separate multipliers for each prior and checks the pruned graph.
     If return_potentials is true, append the initial and final phi to the result.
     If return_unthresholded is true, append the weights before thresholding.
+    W_init optionally warm-starts the weights in directions allowed by phi.
     """
     X = np.asarray(X, dtype=float)
     phi = potential_from_connectivity(reachability_matrix)
@@ -482,7 +491,8 @@ def notears_linear(
     prior_knowledge = {} if prior_knowledge is None else prior_knowledge
     exist_edges = prior_knowledge.get("exist_edge_pairs", [])
     exist_paths = prior_knowledge.get("exist_path_pairs", [])
-    phi = repair_p0(phi, [*exist_edges, *exist_paths])
+    if repair_order:
+        phi = repair_p0(phi, [*exist_edges, *exist_paths])
 
     # W = S * ReLU(phi[j] - phi[i]) for a symmetric S. Each active
     # direction represents one unordered pair. Tied pairs are always zero.
@@ -548,6 +558,15 @@ def notears_linear(
     l1_weight = np.tile(lambda1 * scales, 2)
     bounds = [(0, limit) for limit in np.tile(5.0 / scales, 2)]
     split_weights = np.zeros(2 * scales.size)
+    if W_init is not None:
+        W_init = np.asarray(W_init, dtype=float)
+        if W_init.shape != gaps.shape or not np.isfinite(W_init).all():
+            raise ValueError("W_init must be a finite square matrix matching the columns of X")
+        initial_weights = W_init[active]
+        if np.any(np.abs(initial_weights) > 5.0):
+            raise ValueError("Allowed W_init edges must have absolute weight at most 5")
+        theta = initial_weights / scales
+        split_weights = np.concatenate((np.maximum(theta, 0.0), np.maximum(-theta, 0.0)))
 
     def soft_objective(split):
         positive, negative = np.split(split, 2)
@@ -630,8 +649,10 @@ def notears_linear(
         _, _, max_e, max_i = violation(*residuals(adjacency(np.zeros(scales.size))))
         converged = not scales.size and max(max_e, max_i) <= h_tol
         if scales.size:
-            for _ in range(max_iter):
+            for outer_iter in range(max_iter):
+                inner_attempt = 0
                 while True:
+                    inner_attempt += 1
                     if joint_parameters is None:
                         sol = _minimize_finite(hard_objective, split_weights, bounds)
                         positive, negative = np.split(sol.x, 2)
@@ -641,6 +662,14 @@ def notears_linear(
                         joint_parameters = sol.x
                         W, _ = _joint_adjacency(joint_parameters, pairs, phi.size)
                     c_e, c_i = residuals(W)
+                    print(
+                        f"NoCurl Hard [{loss_type}] stage={outer_iter + 1} "
+                        f"attempt={inner_attempt} joint_order={joint_parameters is not None} "
+                        f"success={bool(sol.success)} rho_e={rho_e:.1e} rho_i={rho_i:.1e}",
+                        flush=True,
+                    )
+                    print("equality constraints:", np.array2string(c_e, threshold=c_e.size), flush=True)
+                    print("inequality constraints:", np.array2string(c_i, threshold=c_i.size), flush=True)
                     norm_e, norm_i, max_e, max_i = violation(c_e, c_i)
                     increase_e = max_e > h_tol and norm_e > 0.25 * previous_e and rho_e < rho_max
                     increase_i = max_i > h_tol and norm_i > 0.25 * previous_i and rho_i < rho_max
@@ -768,6 +797,18 @@ def evaluate_prior_values(W, prior_knowledge, w_threshold, compare = False):
     return constraint_values
 
 
+def result_filename(prior_type, graph_type, edge_factor, num_nodes, noise,
+                    prior_rate, epsilon, seed, tau, lambda1, compare):
+    """Build the filename used by the NoCurl experiment runners."""
+    margin = 10 if compare else epsilon
+    mode = "compare_" if compare else ""
+    return (
+        f"linear_nocurl_init_from_linear_hard_{prior_type}_{graph_type}{edge_factor}"
+        f"_d{num_nodes}_{noise}_rate{prior_rate}_epsilon{margin}_seed{seed}_tau{tau}"
+        f"_{mode}soft_hard_lambda1{lambda1}_joint_order_repair.json"
+    )
+
+
 if __name__ == '__main__':
     import argparse
     import json
@@ -795,6 +836,8 @@ if __name__ == '__main__':
     parser.add_argument('-tau', '--tau', dest='tau', default=1.0, type=float)
     parser.add_argument("--lambda1", type=float, default=0.1,
                         help="L1 penalty for initialization and the NoCurl fits")
+    parser.add_argument("--warm_start_weights", action="store_true",
+                        help="Initialize NoCurl Hard weights from compatible W_init edges")
     args = parser.parse_args()
     if not np.isfinite(args.lambda1) or args.lambda1 < 0:
         parser.error("--lambda1 must be finite and nonnegative")
@@ -804,10 +847,10 @@ if __name__ == '__main__':
     B_true = utils.simulate_dag(d, s0, graph_type)
     print(f"Run: seed={args.s} d={d} graph={graph_type} edges={s0} tau={args.tau} lambda1={args.lambda1}", flush=True)
     W_true = utils.simulate_parameter(B_true)
-    if not args.c:
-        filename = f"linear_nocurl_init_from_linear_hard_{args.p}_{graph_type}{args.e}_d{d}_{sem_type}_rate{args.r}_epsilon{args.ep}_seed{args.s}_tau{args.tau}_soft_hard_lambda1{args.lambda1}_joint_order_repair.json"
-    else:
-        filename = f"linear_nocurl_init_from_linear_hard_{args.p}_{graph_type}{args.e}_d{d}_{sem_type}_rate{args.r}_epsilon10_seed{args.s}_tau{args.tau}_compare_soft_hard_lambda1{args.lambda1}_joint_order_repair.json"
+    filename = result_filename(
+        args.p, graph_type, args.e, d, sem_type, args.r, args.ep,
+        args.s, args.tau, args.lambda1, args.c,
+    )
 
     X = utils.simulate_linear_sem(W_true, n, sem_type)
     scaler = StandardScaler()
@@ -820,7 +863,8 @@ if __name__ == '__main__':
           {key: len(pairs) for key, pairs in correct_priors.items()}, flush=True)
 
     project_root = Path(__file__).resolve().parent.parent
-    output_dir = project_root / f"linear_nocurl_{args.p}"
+    output_suffix = "_warm_start_weights" if args.warm_start_weights else ""
+    output_dir = project_root / f"linear_nocurl_{args.p}{output_suffix}"
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / filename
 
@@ -837,9 +881,11 @@ if __name__ == '__main__':
         "linear_hard_initialization": {},
         "initialization_epsilon": initialization_epsilon,
         "lambda1": args.lambda1,
+        "warm_start_weights": args.warm_start_weights,
     }
 
     reachability_by_init = {}
+    weights_by_init = {}
     for init_label, priors in (("no_prior", None), ("with_prior", correct_priors)):
         print(f">>> Linear hard initialization [{init_label}] <<<", flush=True)
         start_time = time.perf_counter()
@@ -866,6 +912,7 @@ if __name__ == '__main__':
         closure = nx.transitive_closure(graph, reflexive=None)
         reachability_matrix = nx.to_numpy_array(closure, nodelist=range(d), dtype=int)
         reachability_by_init[init_label] = reachability_matrix
+        weights_by_init[init_label] = W_init
         results["linear_hard_initialization"][init_label] = {
             "W_est": W_init.tolist(),
             "sol_success": bool(success),
@@ -888,14 +935,17 @@ if __name__ == '__main__':
     for label, op, priors, tau, init_label in conditions:
         print(f">>> Evaluation [{label}] <<<", flush=True)
         start_time = time.perf_counter()
+        warm_start = args.warm_start_weights and op == "hard"
         W_est, success, p_init, p_final, W_unthresholded = notears_linear(
             X_std, reachability_matrix=reachability_by_init[init_label],
             lambda1=args.lambda1, loss_type="l2", tau=tau,
             prior_knowledge=priors, w_threshold=args.t, epsilon=args.ep,
             compare=args.c, op=op, return_potentials=True,
             return_unthresholded=True,
+            W_init=weights_by_init[init_label] if warm_start else None,
         )
         results[f"initialization_source_{label}"] = init_label
+        results[f"warm_start_weights_{label}"] = warm_start
         results[f"running_time_{label}"] = time.perf_counter() - start_time
         results[f"W_est_unthresholded_{label}"] = W_unthresholded.tolist()
         results[f"W_est_{label}"] = W_est.tolist()

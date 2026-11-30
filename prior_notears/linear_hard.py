@@ -162,8 +162,13 @@ def _forbid_paths(W, path_pairs):
     grad_W = 2.0 * W * grad_A
     return value, grad_W.reshape(-1)
 
-def _exist_paths(W, w_thres, path_pairs, coefficient=None, sharpness=50.0):
-    """Return path values and their coefficient-weighted gradient."""
+def _exist_paths(W, w_thres, path_pairs, coefficient=None, sharpness=50.0,
+                 nofloor=False):
+    """Return path values and their coefficient-weighted gradient.
+
+    nofloor=True shifts A by softplus(-w_thres**2) so that A(W=0) = 0 and
+    absent edges cannot accumulate into path values through expm.
+    """
     W = np.asarray(W, dtype=float)
     if coefficient is not None:
         coefficient = np.asarray(coefficient, dtype=float)
@@ -178,6 +183,8 @@ def _exist_paths(W, w_thres, path_pairs, coefficient=None, sharpness=50.0):
 
     X = W * W - w_thres * w_thres
     A = softplus(X, sharpness)
+    if nofloor:
+        A = A - softplus(-w_thres * w_thres, sharpness)
     E = slin.expm(A)
 
     values = np.array([E[i, j] for i, j in path_pairs])

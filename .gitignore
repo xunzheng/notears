@@ -115,4 +115,4 @@ RoaDs/
 outputs/
 analysis_results/
 DAG-NoCurl/
-trials/linear_*/
+trials/linear_*/external/

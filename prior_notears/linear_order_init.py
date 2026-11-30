@@ -193,8 +193,13 @@ def _forbid_paths(W, path_pairs, coefficient=None):
 
     return values, grad_W.reshape(-1)
 
-def _exist_paths(W, w_thres, path_pairs, coefficient=None, sharpness=50.0):
-    """Return path values and their coefficient-weighted gradient."""
+def _exist_paths(W, w_thres, path_pairs, coefficient=None, sharpness=50.0,
+                 nofloor=False):
+    """Return path values and their coefficient-weighted gradient.
+
+    nofloor=True shifts A by softplus(-w_thres**2) so that A(W=0) = 0 and
+    absent edges cannot accumulate into path values through expm.
+    """
     W = np.asarray(W, dtype=float)
     if coefficient is not None:
         coefficient = np.asarray(coefficient, dtype=float)
@@ -209,6 +214,8 @@ def _exist_paths(W, w_thres, path_pairs, coefficient=None, sharpness=50.0):
 
     X = W * W - w_thres * w_thres
     A = softplus(X, sharpness)
+    if nofloor:
+        A = A - softplus(-w_thres * w_thres, sharpness)
     E = slin.expm(A)
 
     values = np.array([E[i, j] for i, j in path_pairs])
@@ -518,7 +525,8 @@ def _p0(W):
     value = 0.5*np.sum(W ** 2)
     grad = W
     return value, grad.reshape(-1)
-def evaluate_prior_values(W, prior_knowledge, w_threshold, compare = False):
+def evaluate_prior_values(W, prior_knowledge, w_threshold, compare = False,
+                          nofloor=False):
     constraint_values = {}
 
     forbid_functions = {
@@ -555,10 +563,12 @@ def evaluate_prior_values(W, prior_knowledge, w_threshold, compare = False):
             ]
 
         elif prior_key in exist_functions:
+            options = {"nofloor": True} if nofloor and prior_key == "exist_path_pairs" else {}
             values = exist_functions[prior_key](
                 W,
                 w_threshold,
                 pairs,
+                **options,
             )
 
             values = np.asarray(values).reshape(-1).tolist()
@@ -1251,6 +1261,7 @@ def notears_linear(X, lambda1, loss_type, tau, prior_knowledge=None, max_iter=10
                 f"L1={diagnostics['L1']:.4g} L2={diagnostics['L2']:.4g}",
                 flush=True,
             )
+            print(f"acyclicity constraint: [{h_new:.16e}]", flush=True)
             W_new = _adj(w_new)
             c_e_new = combined_equality_constraints(W_new, coefficient=None)
             i_value_new = combined_inequality_constraints(W_new, coefficient=None)
@@ -1298,7 +1309,7 @@ if __name__ == '__main__':
     parser.add_argument('-d', '--num_nodes', dest='d', default=10, type=int)
     parser.add_argument('-e', '--num_edges_per_node', dest='e', default=1, type=int)
     parser.add_argument('-g', '--graph_type', dest='g', default="ER", type=str)
-    parser.add_argument('-l', '--loss_type', choices=('l2',), default='l2')
+    parser.add_argument('-l', '--loss_type', choices=('l2', 'likelihood'), default='l2')
     parser.add_argument('-n', '--noise', dest='n', default="gauss", type=str)
     parser.add_argument('-p', '--prior_type', dest='p', default="mix", type=str)
     parser.add_argument('-r', '--prior_rate', dest='r', default=0.25, type=float)
@@ -1316,13 +1327,15 @@ if __name__ == '__main__':
     utils.set_random_seed(args.s)
     n, d, s0, graph_type, sem_type = 2000, args.d, args.e*args.d, args.g, args.n
     B_true = utils.simulate_dag(d, s0, graph_type)
-    print(f"Run: seed={args.s} d={d} graph={graph_type} edges={s0} tau={args.tau} lambda1={args.lambda1}", flush=True)
+    print(f"Run: seed={args.s} d={d} graph={graph_type} edges={s0} tau={args.tau} "
+          f"lambda1={args.lambda1} loss_type={args.loss_type}", flush=True)
     W_true = utils.simulate_parameter(B_true)
     epsilon = 10 if args.c else args.ep
     mode = "mtl_compare_lbfgsb" if args.c else "mtl_lbfgsb"
+    loss_tag = "l2_unit_noise" if args.loss_type == "l2" else "likelihood"
     filename = (
         f"linear_{args.p}_{graph_type}{args.e}_d{d}_{sem_type}_rate{args.r}_"
-        f"epsilon{epsilon}_seed{args.s}_tau{args.tau}_{mode}_l2_unit_noise_lambda1{args.lambda1}_order_init.json"
+        f"epsilon{epsilon}_seed{args.s}_tau{args.tau}_{mode}_{loss_tag}_lambda1{args.lambda1}_order_init.json"
     )
 
     X = utils.simulate_linear_sem(W_true, n, sem_type)
@@ -1342,6 +1355,7 @@ if __name__ == '__main__':
         "prior_knowledge_perfect_l2": correct_priors,
         "evaluation_status": evaluation_status,
         "lambda1": args.lambda1,
+        "loss_type": args.loss_type,
     }
 
     labels = ("no_prior_l2", "prior_perfect_l2")
@@ -1350,16 +1364,16 @@ if __name__ == '__main__':
         start_time = time.perf_counter()
         if label == "no_prior_l2":
             W_est = linear.notears_linear(
-                X_std, lambda1=args.lambda1, loss_type="l2", w_threshold=args.t,
+                X_std, lambda1=args.lambda1, loss_type=args.loss_type, w_threshold=args.t,
             )
         else:
             W_init, init_success = fit_order_initialization(
-                X_std, args.lambda1, "l2", correct_priors.get("exist_path_pairs", []),
+                X_std, args.lambda1, args.loss_type, correct_priors.get("exist_path_pairs", []),
             )
             results["W_init"] = W_init.tolist()
             results["W_init_success"] = bool(init_success)
             W_est, success = notears_linear(
-                X_std, lambda1=args.lambda1, loss_type="l2", tau=args.tau,
+                X_std, lambda1=args.lambda1, loss_type=args.loss_type, tau=args.tau,
                 prior_knowledge=correct_priors, w_threshold=args.t,
                 epsilon=args.ep, compare=args.c, W_init=W_init,
             )
@@ -1368,7 +1382,7 @@ if __name__ == '__main__':
         results[f"running_time_{label}"] = time.perf_counter() - start_time
         results[f"W_est_{label}"] = W_est.tolist()
         results[f"h_est_{label}"] = float(_h(W_est)[0])
-        results[f"loss_{label}"] = float(_loss(W_est, X_std, "l2")[0])
+        results[f"loss_{label}"] = float(_loss(W_est, X_std, args.loss_type)[0])
         results[f"constraint_values_{label}"] = evaluate_prior_values(
             W_est, correct_priors, args.t, args.c,
         )
@@ -1388,7 +1402,9 @@ if __name__ == '__main__':
             evaluation_status[label] = {"status": "completed"}
 
     project_root = Path(__file__).resolve().parent.parent
-    output_dir = project_root / f"linear_{args.p}"
+    output_dir = project_root / (
+        f"linear_{args.p}_likelihood" if args.loss_type == "likelihood" else f"linear_{args.p}"
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
 
     output_path = output_dir / filename

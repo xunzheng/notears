@@ -1,4 +1,4 @@
-"""Add CPDAG accuracy metrics to saved experiment JSON files in place.
+"""Add SHD to the prior-constrained true MEC to saved experiment JSON files in place.
 
 Examples (run with the project's Python environment):
     python add_mec_accuracy.py linear_exist_trek_pairs_soft
@@ -7,11 +7,10 @@ Examples (run with the project's Python environment):
 
 By default all four prior/no-prior likelihood/L2 cases are evaluated. Missing
 cases are skipped. Invalid matrices are reported without preventing other cases
-from being processed. Undefined F1 values are saved as JSON null.
+from being processed. With no saved priors, the true MEC is unrestricted.
 """
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 import stat
@@ -45,7 +44,7 @@ def atomic_write(path, result):
             temporary.unlink()
 
 
-def update_file(path, keys, evaluator, dry_run=False):
+def update_file(path, keys, evaluator, dry_run=False, *, output_prefix='acc_MEC_'):
     import numpy as np
 
     with path.open(encoding='utf-8') as stream:
@@ -64,13 +63,12 @@ def update_file(path, keys, evaluator, dry_run=False):
             weights = np.asarray(result[key], dtype=float)
             if not np.isfinite(weights).all():
                 raise ValueError('Weights contain NaN or infinity')
-            scores = evaluator(truth, weights != 0)
-            # The selected function returns NaN for undefined F1 scores.
-            scores = {
-                name: None if isinstance(value, float) and not math.isfinite(value) else value
-                for name, value in scores.items()
-            }
-            output_key = 'acc_MEC_' + key.removeprefix('W_est_')
+            loss = "ll" if "ll" in key.removeprefix("W_est_").split("_") else "l2"
+            priors = result.get(f"prior_knowledge_perfect_{loss}")
+            if priors is None:
+                priors = result.get(f"prior_knowledge_{loss}")
+            scores = evaluator(truth, weights != 0, priors)
+            output_key = output_prefix + key.removeprefix('W_est_')
             result[output_key] = scores
             updated.append(output_key)
         except Exception as exc:
@@ -86,6 +84,7 @@ def main(argv=None):
     parser.add_argument('--keys', nargs='+', default=list(DEFAULT_KEYS), metavar='W_EST_KEY',
                         help='W_est_* fields to evaluate (default: all four cases)')
     parser.add_argument('--dry-run', action='store_true', help='Compute and report metrics without writing files')
+    parser.add_argument('--output-prefix', default='acc_MEC_', help='Prefix for the saved metric keys')
     args = parser.parse_args(argv)
     if not args.folder.is_dir():
         parser.error(f'Folder does not exist: {args.folder}')
@@ -106,7 +105,9 @@ def main(argv=None):
     files_updated = metrics_updated = missing_count = failed_count = 0
     for path in paths:
         try:
-            updated, missing, failed = update_file(path, keys, count_MEC_accuracy, args.dry_run)
+            updated, missing, failed = update_file(
+                path, keys, count_MEC_accuracy, args.dry_run, output_prefix=args.output_prefix,
+            )
         except Exception as exc:
             print(f'ERROR {path}: {exc}', file=sys.stderr)
             failed_count += 1

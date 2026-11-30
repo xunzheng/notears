@@ -46,16 +46,16 @@ wait_for_one() {
     return 0
 }
 
-NODE_COUNTS=(10 20 30 40 50)
+NODE_COUNTS=(30)
 EPSILONS=(0.05)
-LAMBDA1_VALUES=(0.05)
+LAMBDA1_VALUES=(0.10)
 # TAU_SETTINGS=(1.0 3.0 10.0 15.0) #"1.0 0.5" "1.0 0.0"
-NOISE_TYPES=(gumbel)
+NOISE_TYPES=(gauss)
 PRIOR_TYPES=(
     # forbid_edge_pairs
     # forbid_path_pairs
     # forbid_trek_pairs
-    exist_edge_pairs
+    # exist_edge_pairs
     exist_path_pairs
     # exist_trek_pairs
     # mix
@@ -70,8 +70,15 @@ GRAPH_SETTINGS=(
     # "ER:4"
     # "SF:4"
 )
-# Decimal spelling matches the float values in Python output filenames.
+# Normalize the spellings used in Python output filenames (e.g. 0.10 -> 0.1).
 # EPSILONS=(0.1 0.01 0.001 0.0001)
+for parameter in EPSILONS LAMBDA1_VALUES PRIOR_RATES; do
+    declare -n values="${parameter}"
+    for index in "${!values[@]}"; do
+        values[$index]=$("${PYTHON_BIN}" -c 'import sys; print(float(sys.argv[1]))' "${values[$index]}")
+    done
+    unset -n values
+done
 cd "${PROJECT_ROOT}"
 
 for seed in {0..9}; do
@@ -89,7 +96,7 @@ for seed in {0..9}; do
                             for lambda1 in "${LAMBDA1_VALUES[@]}"; do
                                 echo "Running seed=${seed} d=${d} graph=${graph_type}${edge_factor} noise=${noise_type} prior=${prior_type} rate=${prior_rate} epsilon=${epsilon} lambda1=${lambda1}"
 
-                                output_dir="${PROJECT_ROOT}/linear_nocurl_${prior_type}"
+                                output_dir="${PROJECT_ROOT}/linear_nocurl_${prior_type}_warm_start_weights"
                                 log_dir="${output_dir}/log"
                                 result_stem="linear_nocurl_init_from_linear_hard_${prior_type}_${graph_type}${edge_factor}_d${d}_${noise_type}_rate${prior_rate}_epsilon${epsilon}_seed${seed}_tau1.0_soft_hard_lambda1${lambda1}_joint_order_repair"
                                 result_file="${output_dir}/${result_stem}.json"
@@ -107,7 +114,8 @@ for seed in {0..9}; do
                                         --prior_rate "${prior_rate}" \
                                         --epsilon "${epsilon}" \
                                         --lambda1 "${lambda1}" \
-                                        --tau 1.0
+                                        --tau 1.0 \
+                                        --warm_start_weights
 
                                     if [[ ! -f "${result_file}" ]]; then
                                         echo "Expected result file was not created: ${result_file}" >&2
