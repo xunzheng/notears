@@ -5,6 +5,7 @@ from functools import partial
 import networkx as nx
 import numpy as np
 import torch
+from scipy.special import expit
 
 from notears.nonlinear import NotearsMLP, squared_loss
 from prior_notears import linear_nocurl_joint_order_repair as linear_nocurl
@@ -15,10 +16,45 @@ from prior_notears.nonlinear_order_init import fit_order_initialization
 from prior_notears.repair_nocurl_order import repair_p0
 
 
+
+def _gate_paths(W, w_thres, path_pairs, coefficient=None, gate_sharpness=100.0):
+    """Length-neutral path strength R = (I - G)^{-1} - I.
+
+    G_ij = (sigmoid(s (W_ij^2 - t^2)) - sigmoid(-s t^2)) / (1 - sigmoid(-s t^2))
+    is a gate with G(0) = 0 and G(inf) = 1, so every edge counts as either
+    "on" or "off" regardless of its magnitude. R_ij sums gate products over all
+    i -> j paths without the 1/k! weights of expm, so a long chain of on-edges
+    satisfies a constraint as easily as a direct shortcut. Under a fixed
+    NoCurl order G is strictly triangular (nilpotent) and I - G is invertible.
+    """
+    W = np.asarray(W, dtype=float)
+    if len(path_pairs) == 0:
+        return np.empty(0) if coefficient is None else (np.empty(0), np.zeros(W.size))
+    s = gate_sharpness
+    mask = (W != 0).astype(float)
+    sig = expit(s * (W * W - w_thres * w_thres))
+    floor = expit(-s * w_thres * w_thres)
+    scale = 1.0 / (1.0 - floor)
+    G = mask * (sig - floor) * scale
+    eye = np.eye(len(W))
+    N = np.linalg.inv(eye - G)
+    R = N - eye
+    values = np.array([R[i, j] for i, j in path_pairs])
+    if coefficient is None:
+        return values
+    C = np.zeros_like(W)
+    for k, (i, j) in enumerate(path_pairs):
+        C[i, j] += coefficient[k]
+    grad_G = N.T @ C @ N.T
+    grad_W = grad_G * mask * scale * s * sig * (1 - sig) * (2.0 * W)
+    return values, grad_W.reshape(-1)
+
+
 class _PriorConstraints:
     """Reuse the linear NoCurl residuals and weighted adjacency gradients."""
 
-    def __init__(self, priors, threshold, epsilon, sharpness, compare):
+    def __init__(self, priors, threshold, epsilon, sharpness, compare,
+                 path_measure="expm", gate_sharpness=100.0):
         self.threshold = threshold
         self.epsilon = epsilon
         equalities = [
@@ -33,6 +69,10 @@ class _PriorConstraints:
         if compare:
             equalities.append(
                 (partial(linear_nocurl._exist_paths2, w_thres=threshold), "exist_path_pairs")
+            )
+        elif path_measure == "gate":
+            inequalities.append(
+                (partial(_gate_paths, gate_sharpness=gate_sharpness), "exist_path_pairs")
             )
         else:
             inequalities.append(
@@ -120,8 +160,10 @@ class _NoCurlMLP(NotearsMLP):
 
 
 def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
-                w_threshold, sharpness, epsilon, compare, max_iter, h_tol, rho_max):
-    constraints = _PriorConstraints(priors, w_threshold, epsilon, sharpness, compare)
+                w_threshold, sharpness, epsilon, compare, max_iter, h_tol, rho_max,
+                path_measure="expm", gate_sharpness=100.0):
+    constraints = _PriorConstraints(priors, w_threshold, epsilon, sharpness, compare,
+                                    path_measure, gate_sharpness)
     hard = op == "hard" and bool(constraints.equalities or constraints.inequalities)
     alpha = np.zeros(sum(len(pairs) for _, pairs in constraints.equalities))
     beta = np.zeros(sum(len(pairs) for _, pairs in constraints.inequalities))
@@ -194,6 +236,7 @@ def notears_nonlinear(
     X, prior_knowledge=None, *, w_threshold=0.3, dims=None, bias=True, op="hard",
     lambda1=0.035, lambda2=0.01, tau=1.0,
     sharpness=50.0, epsilon=0.1, compare=False,
+    path_measure="expm", gate_sharpness=100.0,
     max_iter=100, h_tol=1e-8, rho_max=1e16, weight_bound=None,
     return_initialization=False,
 ):
@@ -203,6 +246,8 @@ def notears_nonlinear(
         raise ValueError("X must be a finite, nonempty sample-by-node matrix")
     if op not in ("soft", "hard"):
         raise ValueError("op must be 'soft' or 'hard'")
+    if path_measure not in ("expm", "gate"):
+        raise ValueError("path_measure must be 'expm' or 'gate'")
     if not np.isfinite(w_threshold) or w_threshold < 0:
         raise ValueError("The derivative threshold must be finite and nonnegative")
     if max_iter < 1 or not np.isfinite(h_tol) or h_tol < 0 or not np.isfinite(rho_max) or rho_max < 1:
@@ -241,6 +286,7 @@ def notears_nonlinear(
         model, data, priors, op=op, tau=tau, lambda1=lambda1, lambda2=lambda2,
         w_threshold=w_threshold, sharpness=sharpness, epsilon=epsilon,
         compare=compare, max_iter=max_iter, h_tol=h_tol, rho_max=rho_max,
+        path_measure=path_measure, gate_sharpness=gate_sharpness,
     )
     weights = unthresholded.copy()
     weights[weights < w_threshold] = 0
@@ -248,7 +294,8 @@ def notears_nonlinear(
         satisfied, _ = utils.evaluate_prior_knowledge(weights, priors)
         success = success and satisfied == sum(len(pairs) for pairs in priors.values())
     if return_initialization:
-        constraints = _PriorConstraints(priors, w_threshold, epsilon, sharpness, compare)
+        constraints = _PriorConstraints(priors, w_threshold, epsilon, sharpness, compare,
+                                        path_measure, gate_sharpness)
         c_e, c_i = constraints.residuals(unthresholded)
         return weights, success, {
             "W_init": W_init,
@@ -280,6 +327,9 @@ def main():
 
     parser = experiment_parser(__doc__, lambda1_default=0.035)
     parser.add_argument("--op", choices=("soft", "hard"), default="hard")
+    parser.add_argument("--path_measure", choices=("expm", "gate"), default="expm",
+                        help="exist-path strength: expm(softplus) or gated (I-G)^-1 - I")
+    parser.add_argument("--gate_sharpness", type=float, default=100.0)
     args = parser.parse_args()
     torch.set_default_dtype(torch.float64)
     B_true, W_true, X, X_std, priors = simulate_experiment(args)
@@ -288,7 +338,8 @@ def main():
     weights, success, initialization = notears_nonlinear(
         X_std, priors, op=args.op, lambda1=args.lambda1, lambda2=args.lambda2,
         tau=args.tau, epsilon=args.epsilon, w_threshold=args.w_threshold,
-        compare=args.compare, return_initialization=True,
+        compare=args.compare, path_measure=args.path_measure,
+        gate_sharpness=args.gate_sharpness, return_initialization=True,
     )
     elapsed = time.perf_counter() - start
     satisfied, percentage = utils.evaluate_prior_knowledge(weights, priors)
@@ -306,6 +357,8 @@ def main():
         "tau": args.tau,
         "epsilon": args.epsilon,
         "compare": args.compare,
+        "path_measure": args.path_measure,
+        "gate_sharpness": args.gate_sharpness,
         "edge_strength": "rms_input_derivative",
         "w_threshold": args.w_threshold,
         "first_layer_initialization": "order_init_projected_weights",

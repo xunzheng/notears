@@ -49,7 +49,7 @@ wait_for_one() {
 # Default to the matched comparison at d=30.
 SEEDS=({0..9})
 # NODE_COUNTS=(10 20 30 40 50)
-NODE_COUNTS=(10 40)
+NODE_COUNTS=(20 30 50)
 GRAPH_SETTINGS=(
     # "ER:1"
     "ER:2"
@@ -73,7 +73,15 @@ PRIOR_TYPES=(
     # mix
 )
 PRIOR_RATES=(0.5)
-EPSILONS=(0.05)
+# Exist-path strength: expm (softplus + expm, nofloor) or gate ((I-G)^-1 - I).
+PATH_MEASURE="${PATH_MEASURE:-expm}"
+GATE_SHARPNESS="${GATE_SHARPNESS:-100}"
+if [[ "${PATH_MEASURE}" == gate ]]; then
+    # R counts gated paths (each on-edge ~1), so require nearly one full path.
+    EPSILONS=(0.9)
+else
+    EPSILONS=(0.05)
+fi
 LAMBDA1_VALUES=(0.035)
 LAMBDA2=0.01
 TAU=1.0
@@ -82,7 +90,12 @@ W_THRESHOLD="${DERIVATIVE_THRESHOLD:-0.2}"
 COMPARE=0
 OP=hard  # soft or hard
 mode="${OP}"
-extra_args=(--op "${OP}")
+extra_args=(--op "${OP}" --path_measure "${PATH_MEASURE}")
+measure_tag=""
+if [[ "${PATH_MEASURE}" == gate ]]; then
+    extra_args+=(--gate_sharpness "${GATE_SHARPNESS}")
+    measure_tag="_gate_s${GATE_SHARPNESS}"
+fi
 
 if [[ "${COMPARE}" == 1 ]]; then
     mode+="_compare"
@@ -94,7 +107,7 @@ run_experiment() {
     local output_dir="${PROJECT_ROOT}/nonlinear_nocurl_${prior_type}"
     local stem="nonlinear_nocurl_${prior_type}_${graph_type}${edge_factor}_d${d}_${sem_type}_n${NUM_SAMPLES}"
     stem+="_rate${prior_rate}_epsilon${epsilon}_seed${seed}_tau${TAU}_threshold${W_THRESHOLD}"
-    stem+="_${mode}_l2_unit_noise_lambda1${lambda1}_lambda2${LAMBDA2}_mlp_derivative_order_init_fixed_p"
+    stem+="_${mode}_l2_unit_noise_lambda1${lambda1}_lambda2${LAMBDA2}_mlp_derivative_order_init_fixed_p${measure_tag}"
     local log_dir="${output_dir}/log"
     local result_file="${output_dir}/${stem}.json"
     local log_file="${log_dir}/${stem}.log"

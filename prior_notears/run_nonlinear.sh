@@ -49,7 +49,7 @@ wait_for_one() {
 # Default to the matched comparison at d=30.
 SEEDS=({0..9})
 # NODE_COUNTS=(10 20 30 40 50)
-NODE_COUNTS=(10 40)
+NODE_COUNTS=(20 30 50)
 GRAPH_SETTINGS=(
     # "ER:1"
     "ER:2"
