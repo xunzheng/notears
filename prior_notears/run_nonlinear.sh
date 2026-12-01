@@ -49,7 +49,7 @@ wait_for_one() {
 # Default to the matched comparison at d=30.
 SEEDS=({0..9})
 # NODE_COUNTS=(10 20 30 40 50)
-NODE_COUNTS=(20 30 50)
+NODE_COUNTS=(10 20 30 40 50)
 GRAPH_SETTINGS=(
     # "ER:1"
     "ER:2"
@@ -87,13 +87,21 @@ if [[ "${COMPARE}" == 1 ]]; then
     mode+="_compare"
     extra_args+=(--compare)
 fi
+# Set to 1 to re-initialize collapsed prior-target MLPs once before the soft fit
+# (same rule as NoCurl hard's REVIVE_DEAD_TARGETS).
+REVIVE_DEAD_TARGETS="${REVIVE_DEAD_TARGETS:-1}"
+revive_tag=""
+if [[ "${REVIVE_DEAD_TARGETS}" == 1 ]]; then
+    extra_args+=(--revive_dead_targets)
+    revive_tag="_revive"
+fi
 cd "${PROJECT_ROOT}"
 
 run_experiment() {
     local output_dir="${PROJECT_ROOT}/nonlinear_${prior_type}_order_init"
     local stem="nonlinear_order_init_${prior_type}_${graph_type}${edge_factor}_d${d}_${sem_type}_n${NUM_SAMPLES}"
     stem+="_rate${prior_rate}_epsilon${epsilon}_seed${seed}_tau${TAU}_threshold${W_THRESHOLD}"
-    stem+="_${mode}_l2_unit_noise_lambda1${lambda1}_lambda2${LAMBDA2}_derivative"
+    stem+="_${mode}_l2_unit_noise_lambda1${lambda1}_lambda2${LAMBDA2}_derivative${revive_tag}"
     local log_dir="${output_dir}/log"
     local result_file="${output_dir}/${stem}.json"
     local log_file="${log_dir}/${stem}.log"

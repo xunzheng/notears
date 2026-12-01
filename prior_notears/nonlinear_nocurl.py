@@ -12,7 +12,7 @@ from prior_notears import linear_nocurl_joint_order_repair as linear_nocurl
 from prior_notears import utils
 from prior_notears.lbfgsb_scipy import LBFGSBScipy
 from prior_notears.nonlinear_derivative import predict_and_derivative_adjacency
-from prior_notears.nonlinear_order_init import fit_order_initialization
+from prior_notears.nonlinear_order_init import fit_order_initialization, reinitialize_nodes
 from prior_notears.repair_nocurl_order import repair_p0
 
 
@@ -149,19 +149,35 @@ class _NoCurlMLP(NotearsMLP):
         bounds = [(0, weight_bound) if allowed else (0, 0) for allowed in mask.flatten().tolist()]
         self.fc1_pos.weight.bounds = bounds
         self.fc1_neg.weight.bounds = bounds
+        self.register_buffer("fc1_mask", mask.clone(), persistent=False)
+        self.weight_bound = weight_bound
         self.load_state_dict(initial_model.state_dict())
         with torch.no_grad():
-            signed = self.fc1_pos.weight - self.fc1_neg.weight
-            signed = signed.masked_fill(~mask, 0)
-            if weight_bound is not None:
-                signed = signed.clamp(-weight_bound, weight_bound)
-            self.fc1_pos.weight.copy_(signed.clamp_min(0))
-            self.fc1_neg.weight.copy_((-signed).clamp_min(0))
+            self._set_fc1(self.fc1_pos.weight - self.fc1_neg.weight)
+
+    @torch.no_grad()
+    def _set_fc1(self, signed):
+        """Write signed first-layer weights, projected onto the order mask."""
+        signed = signed.masked_fill(~self.fc1_mask, 0)
+        if self.weight_bound is not None:
+            signed = signed.clamp(-self.weight_bound, self.weight_bound)
+        self.fc1_pos.weight.copy_(signed.clamp_min(0))
+        self.fc1_neg.weight.copy_((-signed).clamp_min(0))
+
+    @torch.no_grad()
+    def reinitialize_nodes(self, nodes, seed=0):
+        """Fresh default initialization for `nodes`, masked by the fixed order.
+
+        See nonlinear_order_init.reinitialize_nodes (shared with Soft).
+        """
+        reinitialize_nodes(self, nodes, seed=seed, fc1_mask=self.fc1_mask)
+        self._set_fc1(self.fc1_pos.weight - self.fc1_neg.weight)
 
 
 def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
                 w_threshold, sharpness, epsilon, compare, max_iter, h_tol, rho_max,
-                path_measure="expm", gate_sharpness=100.0):
+                path_measure="expm", gate_sharpness=100.0,
+                revive_dead_targets=False, revive_tol=1e-3, revive_counts=None):
     constraints = _PriorConstraints(priors, w_threshold, epsilon, sharpness, compare,
                                     path_measure, gate_sharpness)
     hard = op == "hard" and bool(constraints.equalities or constraints.inequalities)
@@ -201,22 +217,71 @@ def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
     def adjacency_matrix():
         return predict_and_derivative_adjacency(model, data)[1].numpy()
 
+    history = []
+    # Target node of every inequality (exist-path) residual, in residual order.
+    inequality_targets = np.array(
+        [int(j) for _, pairs in constraints.inequalities for _, j in pairs], dtype=int
+    )
+    revive_counts = {} if revive_counts is None else revive_counts
+    # (node, rho_i) pairs already revived: at most one restart per node per
+    # penalty level. The pre-AL revive counts as the rho_i = 1 level.
+    revived_at = {(j, 1.0) for j in revive_counts}
+
+    def revive_collapsed(weights, c_i, outer, rho):
+        """Re-initialize targets of violated constraints whose MLP collapsed."""
+        if not revive_dead_targets or not inequality_targets.size:
+            return []
+        violated = np.unique(inequality_targets[c_i > h_tol])
+        nodes = [
+            int(j) for j in violated
+            if weights[:, j].max(initial=0.0) < revive_tol and (int(j), rho) not in revived_at
+        ]
+        if nodes:
+            model.reinitialize_nodes(nodes, seed=len(revived_at) + 1)
+            for j in nodes:
+                revived_at.add((j, rho))
+                revive_counts[j] = revive_counts.get(j, 0) + 1
+            print(f"AL outer={outer} rho_i={rho:.0e}: revived collapsed prior targets {nodes}",
+                  flush=True)
+        return nodes
+
     if not hard:
         solution = optimizer.step(closure, finite_retry=True)
-        return adjacency_matrix(), bool(solution.success)
+        return adjacency_matrix(), bool(solution.success), history
 
     previous_e = previous_i = np.inf
     converged = False
-    for _ in range(max_iter):
+    for outer in range(max_iter):
         while True:
             solution = optimizer.step(closure, finite_retry=True)
-            c_e, c_i = constraints.residuals(adjacency_matrix())
+            weights = adjacency_matrix()
+            c_e, c_i = constraints.residuals(weights)
             abs_e = np.abs(c_e)
             positive_i = np.maximum(c_i, 0.0)
             norm_e, norm_i = np.linalg.norm(abs_e), np.linalg.norm(positive_i)
             max_e, max_i = abs_e.max(initial=0.0), positive_i.max(initial=0.0)
+            history.append({
+                "outer": outer, "rho_e": rho_e, "rho_i": rho_i,
+                "violated": int(np.count_nonzero(abs_e > h_tol) + np.count_nonzero(positive_i > h_tol)),
+                "max_violation": float(max(max_e, max_i)),
+                "max_edge_strength": float(weights.max(initial=0.0)),
+                "num_edges": int(np.count_nonzero(weights >= w_threshold)),
+                "lbfgs_success": bool(solution.success),
+            })
+            print("AL outer={outer} rho_i={rho_i:.0e} violated={violated} "
+                  "max_violation={max_violation:.3g} max_W={max_edge_strength:.2f} "
+                  "edges={num_edges}".format(**history[-1]), flush=True)
             increase_e = max_e > h_tol and norm_e > 0.25 * previous_e and rho_e < rho_max
-            increase_i = max_i > h_tol and norm_i > 0.25 * previous_i and rho_i < rho_max
+            stalled_i = max_i > h_tol and norm_i > 0.25 * previous_i
+            # The AL is about to raise rho_i because the inequalities stalled.
+            # A collapsed target gets no gradient from its constraints, so a
+            # larger rho alone cannot help: first restart such nodes once at
+            # this penalty level and re-solve.
+            revived = revive_collapsed(weights, c_i, outer, rho_i) if stalled_i else []
+            history[-1]["revived"] = revived
+            if revived:
+                continue
+            increase_i = stalled_i and rho_i < rho_max
             if not (increase_e or increase_i):
                 break
             if increase_e:
@@ -229,7 +294,7 @@ def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
         previous_e, previous_i = norm_e, norm_i
         alpha += rho_e * c_e
         beta = np.maximum(beta + rho_i * c_i, 0.0)
-    return adjacency_matrix(), converged
+    return adjacency_matrix(), converged, history
 
 
 def notears_nonlinear(
@@ -238,6 +303,7 @@ def notears_nonlinear(
     sharpness=50.0, epsilon=0.1, compare=False,
     path_measure="expm", gate_sharpness=100.0,
     max_iter=100, h_tol=1e-8, rho_max=1e16, weight_bound=None,
+    revive_dead_targets=False, revive_tol=1e-3,
     return_initialization=False,
 ):
     """Fit an order-guided MLP, repair its potential, then refit with NoCurl."""
@@ -282,11 +348,27 @@ def notears_nonlinear(
     p_init = _rank_potentials(p_repaired)
 
     model = _NoCurlMLP(dims, bias, p_init, weight_bound, initial_model)
-    unthresholded, success = _fit_nocurl(
+    # A prior target whose MLP has collapsed (all incoming derivatives ~0)
+    # makes its exist-path constraints active with zero gradient, so the AL
+    # can never satisfy them. Optionally restart those nodes from the
+    # default initialization.
+    targets = sorted({int(j) for _, j in required_order})
+    with torch.no_grad():
+        W_projected = predict_and_derivative_adjacency(model, data)[1].numpy()
+    dead_targets = [j for j in targets if W_projected[:, j].max(initial=0.0) < revive_tol]
+    revived = dead_targets if revive_dead_targets else []
+    model.reinitialize_nodes(revived)
+    revive_counts = {j: 1 for j in revived}
+    if dead_targets:
+        print(f"Dead prior targets (max incoming strength < {revive_tol}): {dead_targets}; "
+              f"{'revived' if revived else 'not revived'}", flush=True)
+    unthresholded, success, al_history = _fit_nocurl(
         model, data, priors, op=op, tau=tau, lambda1=lambda1, lambda2=lambda2,
         w_threshold=w_threshold, sharpness=sharpness, epsilon=epsilon,
         compare=compare, max_iter=max_iter, h_tol=h_tol, rho_max=rho_max,
         path_measure=path_measure, gate_sharpness=gate_sharpness,
+        revive_dead_targets=revive_dead_targets, revive_tol=revive_tol,
+        revive_counts=revive_counts,
     )
     weights = unthresholded.copy()
     weights[weights < w_threshold] = 0
@@ -314,6 +396,10 @@ def notears_nonlinear(
                 np.count_nonzero(np.abs(c_e) <= h_tol) + np.count_nonzero(c_i <= h_tol)
             ),
             "continuous_priors_total": np.asarray(c_e.size + c_i.size),
+            "dead_prior_targets": np.asarray(dead_targets, dtype=int),
+            "revived_prior_targets": np.asarray(revived, dtype=int),
+            "revive_counts": {str(j): n for j, n in sorted(revive_counts.items())},
+            "al_history": al_history,
         }
     return weights, success
 
@@ -330,6 +416,9 @@ def main():
     parser.add_argument("--path_measure", choices=("expm", "gate"), default="expm",
                         help="exist-path strength: expm(softplus) or gated (I-G)^-1 - I")
     parser.add_argument("--gate_sharpness", type=float, default=100.0)
+    parser.add_argument("--revive_dead_targets", action="store_true",
+                        help="re-initialize prior targets whose MLP collapsed to ~0 before the AL fit")
+    parser.add_argument("--revive_tol", type=float, default=1e-3)
     args = parser.parse_args()
     torch.set_default_dtype(torch.float64)
     B_true, W_true, X, X_std, priors = simulate_experiment(args)
@@ -339,7 +428,9 @@ def main():
         X_std, priors, op=args.op, lambda1=args.lambda1, lambda2=args.lambda2,
         tau=args.tau, epsilon=args.epsilon, w_threshold=args.w_threshold,
         compare=args.compare, path_measure=args.path_measure,
-        gate_sharpness=args.gate_sharpness, return_initialization=True,
+        gate_sharpness=args.gate_sharpness,
+        revive_dead_targets=args.revive_dead_targets, revive_tol=args.revive_tol,
+        return_initialization=True,
     )
     elapsed = time.perf_counter() - start
     satisfied, percentage = utils.evaluate_prior_knowledge(weights, priors)
@@ -359,6 +450,8 @@ def main():
         "compare": args.compare,
         "path_measure": args.path_measure,
         "gate_sharpness": args.gate_sharpness,
+        "revive_dead_targets": args.revive_dead_targets,
+        "revive_tol": args.revive_tol,
         "edge_strength": "rms_input_derivative",
         "w_threshold": args.w_threshold,
         "first_layer_initialization": "order_init_projected_weights",
@@ -371,7 +464,10 @@ def main():
         f"satisfied_percentage_{label}": percentage,
         f"acc_{label}": utils.count_accuracy(B_true, weights != 0),
     }
-    results.update({key: array.tolist() for key, array in initialization.items()})
+    results.update({
+        key: value.tolist() if isinstance(value, np.ndarray) else value
+        for key, value in initialization.items()
+    })
 
     output = args.output
     if output is None:

@@ -122,6 +122,55 @@ def _fit(model, data, *, data_loss, lambda1, lambda2, tau, priors, w_threshold,
     return weights, bool(solution.success and h <= h_tol)
 
 
+@torch.no_grad()
+def reinitialize_nodes(model, nodes, *, seed=0, fc1_mask=None):
+    """Give the MLPs of `nodes` a fresh default NOTEARS-MLP initialization.
+
+    A node whose first- and second-layer weights are both ~0 sits at the
+    saddle of its two-layer MLP: all of its input derivatives, and therefore
+    the gradient of every exist-path term ending at it, are ~0. Only the
+    parameters belonging to `nodes` change. `fc1_mask` (shape of fc1 weights)
+    marks the allowed first-layer entries; by default every entry except the
+    self-loop. Shared by Soft and NoCurl so both reset nodes identically.
+    """
+    nodes = [int(j) for j in nodes]
+    if not nodes:
+        return
+    d, m1 = model.dims[0], model.dims[1]
+    if fc1_mask is None:
+        rows = torch.arange(d * m1) // m1
+        fc1_mask = rows[:, None] != torch.arange(d)[None, :]
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        fresh = NotearsMLP(model.dims, bias=model.fc1_pos.bias is not None)
+    signed = model.fc1_pos.weight - model.fc1_neg.weight
+    fresh_signed = fresh.fc1_pos.weight - fresh.fc1_neg.weight
+    for j in nodes:
+        rows = slice(j * m1, (j + 1) * m1)
+        signed[rows] = fresh_signed[rows]
+        if model.fc1_pos.bias is not None:
+            model.fc1_pos.bias[rows] = fresh.fc1_pos.bias[rows]
+            model.fc1_neg.bias[rows] = fresh.fc1_neg.bias[rows]
+        for layer, fresh_layer in zip(model.fc2, fresh.fc2):
+            layer.weight[j] = fresh_layer.weight[j]
+            if layer.bias is not None:
+                layer.bias[j] = fresh_layer.bias[j]
+    signed = signed.masked_fill(~fc1_mask, 0)
+    model.fc1_pos.weight.copy_(signed.clamp_min(0))
+    model.fc1_neg.weight.copy_((-signed).clamp_min(0))
+
+
+def dead_prior_targets(model, data, priors, revive_tol):
+    """Targets of exist-path/edge priors whose max incoming strength < revive_tol."""
+    targets = sorted({
+        int(j) for key in ("exist_edge_pairs", "exist_path_pairs")
+        for _, j in priors.get(key, [])
+    })
+    with torch.no_grad():
+        weights = predict_and_derivative_adjacency(model, data)[1].numpy()
+    return [j for j in targets if weights[:, j].max(initial=0.0) < revive_tol]
+
+
 INIT_CACHE_DIR = Path(
     os.environ.get(
         "ORDER_INIT_CACHE_DIR",
@@ -200,8 +249,17 @@ def notears_nonlinear(
     compare=False,
     return_initialization=False,
     return_unthresholded=False,
+    revive_dead_targets=False,
+    revive_tol=1e-3,
+    revive_info=None,
 ):
-    """Fit Soft NOTEARS in place, optionally warm-started by an order-guided fit."""
+    """Fit Soft NOTEARS in place, optionally warm-started by an order-guided fit.
+
+    With revive_dead_targets, prior targets whose MLP collapsed in the shared
+    initialization are re-initialized once before the soft fit. This matches
+    NoCurl hard's rule of one restart per node per penalty level: Soft has a
+    single, fixed penalty level (tau), so it gets the pre-fit restart only.
+    """
     parameter = next(model.parameters())
     if parameter.device.type != "cpu" or parameter.dtype != torch.get_default_dtype():
         raise ValueError("Use a CPU model with the current PyTorch default dtype")
@@ -229,7 +287,16 @@ def notears_nonlinear(
         model, data, paths, lambda1=lambda1, lambda2=lambda2, max_iter=max_iter,
         h_tol=h_tol, rho_max=rho_max,
     )
-    weights, success = _fit(model, data - data.mean(dim=0), tau=tau, priors=priors, **options)
+    centered = data - data.mean(dim=0)
+    dead = dead_prior_targets(model, centered, priors, revive_tol)
+    revived = dead if revive_dead_targets else []
+    reinitialize_nodes(model, revived)
+    if dead:
+        print(f"Dead prior targets (max incoming strength < {revive_tol}): {dead}; "
+              f"{'revived' if revived else 'not revived'}", flush=True)
+    if revive_info is not None:
+        revive_info.update(dead_prior_targets=dead, revived_prior_targets=revived)
+    weights, success = _fit(model, centered, tau=tau, priors=priors, **options)
     unthresholded = weights.copy() if return_unthresholded else None
     weights[weights < w_threshold] = 0
     result = (weights, success)
@@ -291,7 +358,11 @@ def main():
 
     from prior_notears import utils
 
-    args = experiment_parser(__doc__, lambda1_default=0.035).parse_args()
+    parser = experiment_parser(__doc__, lambda1_default=0.035)
+    parser.add_argument("--revive_dead_targets", action="store_true",
+                        help="re-initialize prior targets whose MLP collapsed, once before the soft fit")
+    parser.add_argument("--revive_tol", type=float, default=1e-3)
+    args = parser.parse_args()
     torch.set_default_dtype(torch.float64)
     B_true, W_true, X, X_std, priors = simulate_experiment(args)
     d = args.num_nodes
@@ -312,6 +383,8 @@ def main():
         "loss_type": args.loss_type,
         "edge_strength": "rms_input_derivative",
         "w_threshold": args.w_threshold,
+        "revive_dead_targets": args.revive_dead_targets,
+        "revive_tol": args.revive_tol,
     }
     for label, with_prior in (
         # ("no_prior_l2", False),  # no-prior comparison disabled for now
@@ -321,13 +394,17 @@ def main():
         torch.manual_seed(args.seed)
         model = NotearsMLP([d, 10, 1])
         start = time.perf_counter()
+        revive_info = {}
         if with_prior:
             weights, success, W_init, init_success, unthresholded = notears_nonlinear(
                 model, X_std, priors, lambda1=args.lambda1, lambda2=args.lambda2,
                 tau=args.tau, w_threshold=args.w_threshold, epsilon=args.epsilon,
                 compare=args.compare, return_initialization=True,
                 return_unthresholded=True,
+                revive_dead_targets=args.revive_dead_targets, revive_tol=args.revive_tol,
+                revive_info=revive_info,
             )
+            results.update(revive_info)
             results["W_init"] = W_init.tolist()
             results["W_init_success"] = init_success
             results["sol_success_perfect_l2"] = success
@@ -367,7 +444,8 @@ def main():
             f"d{d}_{args.sem_type}_n{args.num_samples}_rate{args.prior_rate}_"
             f"epsilon{args.epsilon}_seed{args.seed}_tau{args.tau}_{mode}_"
             f"derivative_threshold{args.w_threshold}_l2_unit_noise_lambda1{args.lambda1}_"
-            f"lambda2{args.lambda2}_derivative_order_init.json"
+            f"lambda2{args.lambda2}_derivative_order_init"
+            f"{'_revive' if args.revive_dead_targets else ''}.json"
         )
         output = Path(__file__).resolve().parent.parent / f"nonlinear_{args.prior_type}_order_init" / filename
     output.parent.mkdir(parents=True, exist_ok=True)

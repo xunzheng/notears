@@ -780,7 +780,9 @@ def notears_linear(X, lambda1, loss_type, tau, prior_knowledge=None, max_iter=10
 
 
         X = W * W - w_thres * w_thres
-        A = softplus(X, sharpness)
+        # nofloor: shift so that A(W=0) = 0; the shift is constant, so the
+        # gradient is unchanged.
+        A = softplus(X, sharpness) - softplus(-w_thres * w_thres, sharpness)
         E = slin.expm(A)
 
         values = np.array([E[i, j] for i, j in path_pairs])
@@ -1358,7 +1360,10 @@ if __name__ == '__main__':
         "loss_type": args.loss_type,
     }
 
-    labels = ("no_prior_l2", "prior_perfect_l2")
+    labels = (
+        # "no_prior_l2",  # no-prior comparison disabled for now
+        "prior_perfect_l2",
+    )
     for label in labels:
         print(f">>> Evaluation [{label}] <<<", flush=True)
         start_time = time.perf_counter()
@@ -1384,7 +1389,7 @@ if __name__ == '__main__':
         results[f"h_est_{label}"] = float(_h(W_est)[0])
         results[f"loss_{label}"] = float(_loss(W_est, X_std, args.loss_type)[0])
         results[f"constraint_values_{label}"] = evaluate_prior_values(
-            W_est, correct_priors, args.t, args.c,
+            W_est, correct_priors, args.t, args.c, nofloor=True,
         )
         satisfied, percentage = utils.evaluate_prior_knowledge(W_est, correct_priors)
         results[f"satisfied_{label}"] = satisfied

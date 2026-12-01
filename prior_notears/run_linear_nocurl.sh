@@ -46,7 +46,7 @@ wait_for_one() {
     return 0
 }
 
-NODE_COUNTS=(30)
+NODE_COUNTS=(10 20 30 40 50)
 EPSILONS=(0.05)
 LAMBDA1_VALUES=(0.10)
 # TAU_SETTINGS=(1.0 3.0 10.0 15.0) #"1.0 0.5" "1.0 0.0"
@@ -96,9 +96,9 @@ for seed in {0..9}; do
                             for lambda1 in "${LAMBDA1_VALUES[@]}"; do
                                 echo "Running seed=${seed} d=${d} graph=${graph_type}${edge_factor} noise=${noise_type} prior=${prior_type} rate=${prior_rate} epsilon=${epsilon} lambda1=${lambda1}"
 
-                                output_dir="${PROJECT_ROOT}/linear_nocurl_${prior_type}_warm_start_weights"
+                                output_dir="${PROJECT_ROOT}/linear_nocurl_${prior_type}"
                                 log_dir="${output_dir}/log"
-                                result_stem="linear_nocurl_init_from_linear_hard_${prior_type}_${graph_type}${edge_factor}_d${d}_${noise_type}_rate${prior_rate}_epsilon${epsilon}_seed${seed}_tau1.0_soft_hard_lambda1${lambda1}_joint_order_repair"
+                                result_stem="linear_nocurl_${prior_type}_${graph_type}${edge_factor}_d${d}_${noise_type}_rate${prior_rate}_epsilon${epsilon}_seed${seed}_tau1.0_hard_lambda1${lambda1}_order_init_fixed_p"
                                 result_file="${output_dir}/${result_stem}.json"
                                 log_file="${log_dir}/${result_stem}.log"
                                 mkdir -p "${output_dir}" "${log_dir}"
@@ -114,8 +114,7 @@ for seed in {0..9}; do
                                         --prior_rate "${prior_rate}" \
                                         --epsilon "${epsilon}" \
                                         --lambda1 "${lambda1}" \
-                                        --tau 1.0 \
-                                        --warm_start_weights
+                                        --tau 1.0
 
                                     if [[ ! -f "${result_file}" ]]; then
                                         echo "Expected result file was not created: ${result_file}" >&2

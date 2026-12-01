@@ -49,7 +49,18 @@ wait_for_one() {
 # Default to the matched comparison at d=30.
 SEEDS=({0..9})
 # NODE_COUNTS=(10 20 30 40 50)
-NODE_COUNTS=(20 30 50)
+NODE_COUNTS=(10 20 30 40 50)
+# Optional explicit "d:seed" list. When non-empty it replaces the
+# SEEDS x NODE_COUNTS grid. Small-graph revive checks used:
+# "10:0" "10:1" "10:2" "10:4" "20:3" "20:7" "20:9"
+RUN_PAIRS=()
+if (( ${#RUN_PAIRS[@]} == 0 )); then
+    for seed in "${SEEDS[@]}"; do
+        for d in "${NODE_COUNTS[@]}"; do
+            RUN_PAIRS+=("${d}:${seed}")
+        done
+    done
+fi
 GRAPH_SETTINGS=(
     # "ER:1"
     "ER:2"
@@ -76,6 +87,8 @@ PRIOR_RATES=(0.5)
 # Exist-path strength: expm (softplus + expm, nofloor) or gate ((I-G)^-1 - I).
 PATH_MEASURE="${PATH_MEASURE:-expm}"
 GATE_SHARPNESS="${GATE_SHARPNESS:-100}"
+# Set to 1 to re-initialize collapsed prior-target MLPs before the AL fit.
+REVIVE_DEAD_TARGETS="${REVIVE_DEAD_TARGETS:-1}"
 if [[ "${PATH_MEASURE}" == gate ]]; then
     # R counts gated paths (each on-edge ~1), so require nearly one full path.
     EPSILONS=(0.9)
@@ -95,6 +108,10 @@ measure_tag=""
 if [[ "${PATH_MEASURE}" == gate ]]; then
     extra_args+=(--gate_sharpness "${GATE_SHARPNESS}")
     measure_tag="_gate_s${GATE_SHARPNESS}"
+fi
+if [[ "${REVIVE_DEAD_TARGETS}" == 1 ]]; then
+    extra_args+=(--revive_dead_targets)
+    measure_tag+="_revive"
 fi
 
 if [[ "${COMPARE}" == 1 ]]; then
@@ -142,8 +159,10 @@ run_experiment() {
     fi
 }
 
-for seed in "${SEEDS[@]}"; do
-    for d in "${NODE_COUNTS[@]}"; do
+for run_pair in "${RUN_PAIRS[@]}"; do
+    d="${run_pair%%:*}"
+    seed="${run_pair##*:}"
+    {
         for graph_setting in "${GRAPH_SETTINGS[@]}"; do
             graph_type="${graph_setting%%:*}"
             edge_factor="${graph_setting##*:}"
@@ -159,7 +178,7 @@ for seed in "${SEEDS[@]}"; do
                 done
             done
         done
-    done
+    }
 done
 
 while (( ${#pids[@]} > 0 )); do
