@@ -47,9 +47,11 @@ wait_for_one() {
 }
 
 # Default to the matched comparison at d=30.
+# SEEDS=({0..9})
 SEEDS=({0..9})
 # NODE_COUNTS=(10 20 30 40 50)
-NODE_COUNTS=(10 20 30 40 50)
+# d10 n1000 lambda2=0.01 is already done (seeds 0-9); add 10 back to rerun it.
+NODE_COUNTS=(40)
 GRAPH_SETTINGS=(
     # "ER:1"
     "ER:2"
@@ -62,7 +64,9 @@ SEM_TYPES=(
     gp
     # gp-add
 )
-NUM_SAMPLES=2000
+# Sample sizes (n2000 at d10 is solved even without priors; smaller n is where
+# priors should matter). Run outermost so the fast small-n results come first.
+NUM_SAMPLES_VALUES=(1000)
 PRIOR_TYPES=(
     # forbid_edge_pairs
     # forbid_path_pairs
@@ -74,8 +78,18 @@ PRIOR_TYPES=(
 )
 PRIOR_RATES=(0.5)
 EPSILONS=(0.05)
+# Sparsity: l1 (mean |derivative|) or mcp (quasi-MCP of Deng et al. 2024 on the
+# RMS edge strength). lambda 0.035 = same slope at 0 as L1; d10 seed0 smoke
+# tests ruled out 0.1 (worse F1 and held-out NLL) and hence 0.19.
+PENALTY="${PENALTY:-mcp}"
+MCP_DELTA="${MCP_DELTA:-0.2}"
 LAMBDA1_VALUES=(0.035)
-LAMBDA2=0.01
+# L2 weight decay. Main setting n=1000: the soft no-prior held-out NLL tied 0.01 vs
+# 0.001 on d10 (paired diff 0.047 < 1 se), so the rule picks the stronger 0.01
+# (NOTEARS-MLP default). 0.001 is kept for the sensitivity appendix.
+LAMBDA2_VALUES=(0.01)
+# Data fit: l2 (squared loss) or nv (per-node Gaussian negative log-likelihood).
+LOSS_TYPE="${LOSS_TYPE:-nv}"
 TAU=1.0
 W_THRESHOLD="${DERIVATIVE_THRESHOLD:-0.2}"
 # Set to 1 to use the alternative path-existence formula.
@@ -95,18 +109,23 @@ if [[ "${REVIVE_DEAD_TARGETS}" == 1 ]]; then
     extra_args+=(--revive_dead_targets)
     revive_tag="_revive"
 fi
+penalty_tag=""
+if [[ "${PENALTY}" == mcp ]]; then
+    extra_args+=(--penalty mcp --mcp_delta "${MCP_DELTA}")
+    penalty_tag="_mcp_delta${MCP_DELTA}"
+fi
 cd "${PROJECT_ROOT}"
 
 run_experiment() {
     local output_dir="${PROJECT_ROOT}/nonlinear_${prior_type}_order_init"
-    local stem="nonlinear_order_init_${prior_type}_${graph_type}${edge_factor}_d${d}_${sem_type}_n${NUM_SAMPLES}"
+    local stem="nonlinear_order_init_${prior_type}_${graph_type}${edge_factor}_d${d}_${sem_type}_n${num_samples}"
     stem+="_rate${prior_rate}_epsilon${epsilon}_seed${seed}_tau${TAU}_threshold${W_THRESHOLD}"
-    stem+="_${mode}_l2_unit_noise_lambda1${lambda1}_lambda2${LAMBDA2}_derivative${revive_tag}"
+    stem+="_${mode}_${LOSS_TYPE}_unit_noise_lambda1${lambda1}_lambda2${lambda2}${penalty_tag}_derivative${revive_tag}"
     local log_dir="${output_dir}/log"
     local result_file="${output_dir}/${stem}.json"
     local log_file="${log_dir}/${stem}.log"
     mkdir -p "${log_dir}"
-    echo "Running nonlinear_order_init seed=${seed} d=${d} graph=${graph_type}${edge_factor} sem=${sem_type} prior=${prior_type} rate=${prior_rate} epsilon=${epsilon} lambda1=${lambda1}"
+    echo "Running nonlinear_order_init seed=${seed} d=${d} graph=${graph_type}${edge_factor} sem=${sem_type} prior=${prior_type} rate=${prior_rate} epsilon=${epsilon} lambda1=${lambda1} lambda2=${lambda2} n=${num_samples}"
     (
         "${PYTHON_BIN}" -u -m prior_notears.nonlinear_order_init \
             --seed "${seed}" \
@@ -114,13 +133,13 @@ run_experiment() {
             --num_edges_per_node "${edge_factor}" \
             --graph_type "${graph_type}" \
             --sem_type "${sem_type}" \
-            --num_samples "${NUM_SAMPLES}" \
+            --num_samples "${num_samples}" \
             --prior_type "${prior_type}" \
             --prior_rate "${prior_rate}" \
             --epsilon "${epsilon}" \
-            --loss_type l2 \
+            --loss_type "${LOSS_TYPE}" \
             --lambda1 "${lambda1}" \
-            --lambda2 "${LAMBDA2}" \
+            --lambda2 "${lambda2}" \
             --tau "${TAU}" \
             --w_threshold "${W_THRESHOLD}" \
             --output "${result_file}" \
@@ -136,17 +155,21 @@ run_experiment() {
     fi
 }
 
-for seed in "${SEEDS[@]}"; do
-    for d in "${NODE_COUNTS[@]}"; do
-        for graph_setting in "${GRAPH_SETTINGS[@]}"; do
-            graph_type="${graph_setting%%:*}"
-            edge_factor="${graph_setting##*:}"
-            for sem_type in "${SEM_TYPES[@]}"; do
-                for prior_type in "${PRIOR_TYPES[@]}"; do
-                    for prior_rate in "${PRIOR_RATES[@]}"; do
-                        for epsilon in "${EPSILONS[@]}"; do
-                            for lambda1 in "${LAMBDA1_VALUES[@]}"; do
-                                run_experiment
+for num_samples in "${NUM_SAMPLES_VALUES[@]}"; do
+    for seed in "${SEEDS[@]}"; do
+        for d in "${NODE_COUNTS[@]}"; do
+            for graph_setting in "${GRAPH_SETTINGS[@]}"; do
+                graph_type="${graph_setting%%:*}"
+                edge_factor="${graph_setting##*:}"
+                for sem_type in "${SEM_TYPES[@]}"; do
+                    for prior_type in "${PRIOR_TYPES[@]}"; do
+                        for prior_rate in "${PRIOR_RATES[@]}"; do
+                            for epsilon in "${EPSILONS[@]}"; do
+                                for lambda1 in "${LAMBDA1_VALUES[@]}"; do
+                                    for lambda2 in "${LAMBDA2_VALUES[@]}"; do
+                                        run_experiment
+                                    done
+                                done
                             done
                         done
                     done

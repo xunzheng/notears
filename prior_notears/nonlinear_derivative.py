@@ -54,3 +54,26 @@ def predict_and_derivative_adjacency(model, data, *, return_derivative_l1=False)
     if return_derivative_l1:
         return values.squeeze(-1), weights, derivatives.abs().mean(dim=0).sum()
     return values.squeeze(-1), weights
+
+
+SPARSITY_PENALTIES = ("l1", "mcp")
+
+
+def sparsity_penalty(weights, derivative_l1, *, penalty, lambda1, mcp_delta=0.2):
+    """Sparsity regularizer on the input sensitivities.
+
+    l1:  lambda1 * sum_ij mean_n |df_j/dx_i|               (original DCE L1)
+    mcp: sum_ij p(W_ij), quasi-MCP of Deng et al. (2024) on the RMS edge
+         strength W_ij, p(t) = lambda1 * (t - t^2 / (2 delta)) for t < delta,
+         and lambda1 * delta / 2 otherwise. Edges stronger than delta are no
+         longer shrunk; the per-edge cost is capped at lambda1 * delta / 2.
+    """
+    if penalty == "l1":
+        return lambda1 * derivative_l1
+    if penalty == "mcp":
+        if not mcp_delta > 0:
+            raise ValueError("mcp_delta must be positive")
+        inside = weights - weights * weights / (2 * mcp_delta)
+        capped = weights.new_tensor(mcp_delta / 2)
+        return lambda1 * torch.where(weights < mcp_delta, inside, capped).sum()
+    raise ValueError(f"Unknown sparsity penalty {penalty!r}")

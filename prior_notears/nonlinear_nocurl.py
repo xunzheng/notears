@@ -7,17 +7,20 @@ import numpy as np
 import torch
 from scipy.special import expit
 
-from notears.nonlinear import NotearsMLP, squared_loss
+from notears.nonlinear import NotearsMLP
 from prior_notears import linear_nocurl_joint_order_repair as linear_nocurl
 from prior_notears import utils
 from prior_notears.lbfgsb_scipy import LBFGSBScipy
-from prior_notears.nonlinear_derivative import predict_and_derivative_adjacency
-from prior_notears.nonlinear_order_init import fit_order_initialization, reinitialize_nodes
+from prior_notears.nonlinear_derivative import predict_and_derivative_adjacency, sparsity_penalty
+from prior_notears.nonlinear_order_init import (
+    data_loss_for, fit_order_initialization, nv_loglik_loss, reinitialize_nodes,
+)
 from prior_notears.repair_nocurl_order import repair_p0
 
 
 
-def _gate_paths(W, w_thres, path_pairs, coefficient=None, gate_sharpness=100.0):
+def _gate_paths(W, w_thres, path_pairs, coefficient=None, gate_sharpness=100.0,
+                gate_center=None):
     """Length-neutral path strength R = (I - G)^{-1} - I.
 
     G_ij = (sigmoid(s (W_ij^2 - t^2)) - sigmoid(-s t^2)) / (1 - sigmoid(-s t^2))
@@ -26,14 +29,21 @@ def _gate_paths(W, w_thres, path_pairs, coefficient=None, gate_sharpness=100.0):
     i -> j paths without the 1/k! weights of expm, so a long chain of on-edges
     satisfies a constraint as easily as a direct shortcut. Under a fixed
     NoCurl order G is strictly triangular (nilpotent) and I - G is invertible.
+
+    gate_center (c, default t) sets where the gate switches: the formula uses
+    c in place of t. With c = t an edge exactly at the evaluation threshold
+    already has G ~ 0.5, so many sub-threshold paths can add up to R >= eps
+    although no path survives thresholding. Choosing c > t makes sub-threshold
+    edges contribute G ~ 0, so R >= eps requires a path of edges above t.
     """
     W = np.asarray(W, dtype=float)
     if len(path_pairs) == 0:
         return np.empty(0) if coefficient is None else (np.empty(0), np.zeros(W.size))
     s = gate_sharpness
+    c = w_thres if gate_center is None else gate_center
     mask = (W != 0).astype(float)
-    sig = expit(s * (W * W - w_thres * w_thres))
-    floor = expit(-s * w_thres * w_thres)
+    sig = expit(s * (W * W - c * c))
+    floor = expit(-s * c * c)
     scale = 1.0 / (1.0 - floor)
     G = mask * (sig - floor) * scale
     eye = np.eye(len(W))
@@ -54,7 +64,7 @@ class _PriorConstraints:
     """Reuse the linear NoCurl residuals and weighted adjacency gradients."""
 
     def __init__(self, priors, threshold, epsilon, sharpness, compare,
-                 path_measure="expm", gate_sharpness=100.0):
+                 path_measure="expm", gate_sharpness=100.0, gate_center=None):
         self.threshold = threshold
         self.epsilon = epsilon
         equalities = [
@@ -72,7 +82,8 @@ class _PriorConstraints:
             )
         elif path_measure == "gate":
             inequalities.append(
-                (partial(_gate_paths, gate_sharpness=gate_sharpness), "exist_path_pairs")
+                (partial(_gate_paths, gate_sharpness=gate_sharpness, gate_center=gate_center),
+                 "exist_path_pairs")
             )
         else:
             inequalities.append(
@@ -176,11 +187,13 @@ class _NoCurlMLP(NotearsMLP):
 
 def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
                 w_threshold, sharpness, epsilon, compare, max_iter, h_tol, rho_max,
-                path_measure="expm", gate_sharpness=100.0,
-                revive_dead_targets=False, revive_tol=1e-3, revive_counts=None):
+                path_measure="expm", gate_sharpness=100.0, gate_center=None,
+                revive_dead_targets=False, revive_tol=1e-3, revive_counts=None,
+                loss_type="l2", penalty="l1", mcp_delta=0.2):
     constraints = _PriorConstraints(priors, w_threshold, epsilon, sharpness, compare,
-                                    path_measure, gate_sharpness)
+                                    path_measure, gate_sharpness, gate_center)
     hard = op == "hard" and bool(constraints.equalities or constraints.inequalities)
+    data_loss = data_loss_for(loss_type)
     alpha = np.zeros(sum(len(pairs) for _, pairs in constraints.equalities))
     beta = np.zeros(sum(len(pairs) for _, pairs in constraints.inequalities))
     rho_e = rho_i = 1.0
@@ -191,21 +204,23 @@ def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
         output, adjacency, derivative_l1 = predict_and_derivative_adjacency(
             model, data, return_derivative_l1=True
         )
-        primal = squared_loss(output, data) + lambda1 * derivative_l1 + 0.5 * lambda2 * model.l2_reg()
+        sparsity = sparsity_penalty(adjacency, derivative_l1, penalty=penalty,
+                                    lambda1=lambda1, mcp_delta=mcp_delta)
+        primal = data_loss(output, data) + sparsity + 0.5 * lambda2 * model.l2_reg()
         weights = adjacency.detach().numpy().astype(float, copy=False)
         c_e, c_i = constraints.residuals(weights)
         if hard:
             positive = np.maximum(beta + rho_i * c_i, 0.0)
-            penalty = alpha @ c_e + 0.5 * rho_e * (c_e @ c_e)
-            penalty += ((positive - beta) @ (positive + beta)) / (2 * rho_i)
+            al_term = alpha @ c_e + 0.5 * rho_e * (c_e @ c_e)
+            al_term += ((positive - beta) @ (positive + beta)) / (2 * rho_i)
             coeff_e = alpha + rho_e * c_e
             coeff_i = positive
         else:
-            penalty = tau * (c_e.sum() + np.maximum(c_i, 0.0).sum())
+            al_term = tau * (c_e.sum() + np.maximum(c_i, 0.0).sum())
             coeff_e = np.full_like(c_e, tau)
             coeff_i = tau * (c_i > 0)
         grad = constraints.gradient(weights, coeff_e, coeff_i)
-        objective = primal + primal.new_tensor(penalty)
+        objective = primal + primal.new_tensor(al_term)
         if not torch.isfinite(objective) or not np.isfinite(grad).all():
             raise FloatingPointError("Non-finite NoCurl objective or prior gradient")
         torch.autograd.backward(
@@ -301,9 +316,10 @@ def notears_nonlinear(
     X, prior_knowledge=None, *, w_threshold=0.3, dims=None, bias=True, op="hard",
     lambda1=0.035, lambda2=0.01, tau=1.0,
     sharpness=50.0, epsilon=0.1, compare=False,
-    path_measure="expm", gate_sharpness=100.0,
+    path_measure="expm", gate_sharpness=100.0, gate_center=None,
     max_iter=100, h_tol=1e-8, rho_max=1e16, weight_bound=None,
-    revive_dead_targets=False, revive_tol=1e-3,
+    revive_dead_targets=False, revive_tol=1e-3, loss_type="l2",
+    penalty="l1", mcp_delta=0.2,
     return_initialization=False,
 ):
     """Fit an order-guided MLP, repair its potential, then refit with NoCurl."""
@@ -314,6 +330,8 @@ def notears_nonlinear(
         raise ValueError("op must be 'soft' or 'hard'")
     if path_measure not in ("expm", "gate"):
         raise ValueError("path_measure must be 'expm' or 'gate'")
+    if gate_center is not None and (not np.isfinite(gate_center) or gate_center <= 0):
+        raise ValueError("gate_center must be positive and finite")
     if not np.isfinite(w_threshold) or w_threshold < 0:
         raise ValueError("The derivative threshold must be finite and nonnegative")
     if max_iter < 1 or not np.isfinite(h_tol) or h_tol < 0 or not np.isfinite(rho_max) or rho_max < 1:
@@ -331,7 +349,8 @@ def notears_nonlinear(
     W_init_raw, init_success = fit_order_initialization(
         initial_model, data, exist_paths,
         lambda1=lambda1, lambda2=lambda2, max_iter=max_iter,
-        h_tol=h_tol, rho_max=rho_max, fit_without_paths=True,
+        h_tol=h_tol, rho_max=rho_max, fit_without_paths=True, loss_type=loss_type,
+        penalty=penalty, mcp_delta=mcp_delta,
     )
     W_init = np.where(W_init_raw >= w_threshold, W_init_raw, 0.0)
     graph = nx.from_numpy_array(W_init != 0, create_using=nx.DiGraph)
@@ -366,9 +385,10 @@ def notears_nonlinear(
         model, data, priors, op=op, tau=tau, lambda1=lambda1, lambda2=lambda2,
         w_threshold=w_threshold, sharpness=sharpness, epsilon=epsilon,
         compare=compare, max_iter=max_iter, h_tol=h_tol, rho_max=rho_max,
-        path_measure=path_measure, gate_sharpness=gate_sharpness,
+        path_measure=path_measure, gate_sharpness=gate_sharpness, gate_center=gate_center,
         revive_dead_targets=revive_dead_targets, revive_tol=revive_tol,
-        revive_counts=revive_counts,
+        revive_counts=revive_counts, loss_type=loss_type,
+        penalty=penalty, mcp_delta=mcp_delta,
     )
     weights = unthresholded.copy()
     weights[weights < w_threshold] = 0
@@ -377,9 +397,15 @@ def notears_nonlinear(
         success = success and satisfied == sum(len(pairs) for pairs in priors.values())
     if return_initialization:
         constraints = _PriorConstraints(priors, w_threshold, epsilon, sharpness, compare,
-                                        path_measure, gate_sharpness)
+                                        path_measure, gate_sharpness, gate_center)
         c_e, c_i = constraints.residuals(unthresholded)
+        with torch.no_grad():
+            prediction = predict_and_derivative_adjacency(model, data)[0]
+            nll_train = nv_loglik_loss(prediction, data).item()
+            loss_train = data_loss_for(loss_type)(prediction, data).item()
         return weights, success, {
+            "nll_train": nll_train,
+            "loss_train": loss_train,
             "W_init": W_init,
             "W_init_unthresholded": W_init_raw,
             "W_init_success": np.asarray(init_success),
@@ -409,13 +435,17 @@ def main():
     from pathlib import Path
     import time
 
-    from prior_notears.nonlinear_order_init import experiment_parser, simulate_experiment
+    from prior_notears.nonlinear_order_init import (
+        experiment_parser, penalty_tag, simulate_experiment,
+    )
 
     parser = experiment_parser(__doc__, lambda1_default=0.035)
     parser.add_argument("--op", choices=("soft", "hard"), default="hard")
     parser.add_argument("--path_measure", choices=("expm", "gate"), default="expm",
                         help="exist-path strength: expm(softplus) or gated (I-G)^-1 - I")
     parser.add_argument("--gate_sharpness", type=float, default=100.0)
+    parser.add_argument("--gate_center", type=float, default=None,
+                        help="gate switch point c (default: the derivative threshold t)")
     parser.add_argument("--revive_dead_targets", action="store_true",
                         help="re-initialize prior targets whose MLP collapsed to ~0 before the AL fit")
     parser.add_argument("--revive_tol", type=float, default=1e-3)
@@ -428,8 +458,9 @@ def main():
         X_std, priors, op=args.op, lambda1=args.lambda1, lambda2=args.lambda2,
         tau=args.tau, epsilon=args.epsilon, w_threshold=args.w_threshold,
         compare=args.compare, path_measure=args.path_measure,
-        gate_sharpness=args.gate_sharpness,
+        gate_sharpness=args.gate_sharpness, gate_center=args.gate_center,
         revive_dead_targets=args.revive_dead_targets, revive_tol=args.revive_tol,
+        loss_type=args.loss_type, penalty=args.penalty, mcp_delta=args.mcp_delta,
         return_initialization=True,
     )
     elapsed = time.perf_counter() - start
@@ -443,13 +474,17 @@ def main():
         "prior_knowledge_perfect_l2": priors,
         "loss_type": args.loss_type,
         "lambda1": args.lambda1,
-        "sparsity_regularizer": "mean_absolute_input_derivative",
+        "sparsity_regularizer": ("mean_absolute_input_derivative" if args.penalty == "l1"
+                                 else "quasi_mcp_rms_input_derivative"),
+        "penalty": args.penalty,
+        "mcp_delta": args.mcp_delta,
         "lambda2": args.lambda2,
         "tau": args.tau,
         "epsilon": args.epsilon,
         "compare": args.compare,
         "path_measure": args.path_measure,
         "gate_sharpness": args.gate_sharpness,
+        "gate_center": args.w_threshold if args.gate_center is None else args.gate_center,
         "revive_dead_targets": args.revive_dead_targets,
         "revive_tol": args.revive_tol,
         "edge_strength": "rms_input_derivative",
@@ -476,7 +511,7 @@ def main():
             f"nonlinear_nocurl_{args.prior_type}_{args.graph_type}{args.num_edges_per_node}_"
             f"d{args.num_nodes}_{args.sem_type}_n{args.num_samples}_rate{args.prior_rate}_"
             f"epsilon{args.epsilon}_seed{args.seed}_tau{args.tau}_{mode}_"
-            f"derivative_threshold{args.w_threshold}_l2_unit_noise_lambda1{args.lambda1}_lambda2{args.lambda2}_mlp_derivative_order_init_fixed_p.json"
+            f"derivative_threshold{args.w_threshold}_{args.loss_type}_unit_noise_lambda1{args.lambda1}_lambda2{args.lambda2}{penalty_tag(args)}_mlp_derivative_order_init_fixed_p.json"
         )
         root = Path(__file__).resolve().parent.parent
         output = root / f"nonlinear_nocurl_{args.prior_type}" / filename

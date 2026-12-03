@@ -15,7 +15,37 @@ from notears.nonlinear import NotearsMLP, squared_loss
 from prior_notears import linear_order_init as linear
 from prior_notears.lbfgsb_scipy import LBFGSBScipy
 from prior_notears import nonlinear_derivative
-from prior_notears.nonlinear_derivative import predict_and_derivative_adjacency
+from prior_notears.nonlinear_derivative import (
+    SPARSITY_PENALTIES,
+    predict_and_derivative_adjacency,
+    sparsity_penalty,
+)
+
+
+def nv_loglik_loss(output, target):
+    """Gaussian negative log-likelihood with one noise variance per node.
+
+    For node j with residuals r_nj, minimizing
+    (n/2) log(2 pi s_j^2) + sum_n r_nj^2 / (2 s_j^2) over s_j^2 gives
+    s_j^2 = MSE_j; substituting back and dropping constants, then dividing
+    by n, leaves 0.5 * sum_j log MSE_j (profile likelihood, GOLEM-NV style).
+    Unlike the squared loss it does not assume equal noise variances, which
+    standardized data violates. The log|det| Jacobian term is 0 on a DAG.
+    """
+    n = target.shape[0]
+    mse_per_node = ((output - target) ** 2).sum(dim=0) / n
+    return 0.5 * torch.log(mse_per_node).sum()
+
+
+DATA_LOSSES = {"l2": squared_loss, "nv": nv_loglik_loss}
+
+
+def data_loss_for(loss_type):
+    """Return the data-fit term for a loss_type name ('l2' or 'nv')."""
+    try:
+        return DATA_LOSSES[loss_type]
+    except KeyError:
+        raise ValueError(f"loss_type must be one of {sorted(DATA_LOSSES)}") from None
 
 
 def _soft_prior_terms(priors, w_threshold, sharpness, compare):
@@ -69,7 +99,8 @@ def _reverse_path_term(weights, reverse_mask):
 
 
 def _fit(model, data, *, data_loss, lambda1, lambda2, tau, priors, w_threshold,
-         sharpness, epsilon, compare, max_iter, h_tol, rho_max, reverse_mask=None):
+         sharpness, epsilon, compare, max_iter, h_tol, rho_max, reverse_mask=None,
+         penalty="l1", mcp_delta=0.2):
     prior = _soft_prior_terms(priors, w_threshold, sharpness, compare)
     optimizer = LBFGSBScipy(model.parameters())
     rho, alpha, previous_h = 1.0, 0.0, np.inf
@@ -86,11 +117,12 @@ def _fit(model, data, *, data_loss, lambda1, lambda2, tau, priors, w_threshold,
         prior_value, prior_gradient = prior(weights, epsilon)
         primal = (
             data_loss(prediction, data)
-            + lambda1 * derivative_l1
+            + sparsity_penalty(adjacency, derivative_l1, penalty=penalty,
+                               lambda1=lambda1, mcp_delta=mcp_delta)
             + 0.5 * lambda2 * model.l2_reg()
         )
-        penalty = alpha * h + 0.5 * rho * h**2 + tau * prior_value
-        objective = primal + primal.new_tensor(penalty)
+        al_term = alpha * h + 0.5 * rho * h**2 + tau * prior_value
+        objective = primal + primal.new_tensor(al_term)
         multiplier = alpha + rho * h
         gradient = multiplier * (structural_grad + reverse_grad) + tau * prior_gradient
         if not torch.isfinite(objective) or not np.isfinite(gradient).all():
@@ -193,7 +225,7 @@ def _init_cache_key(model, data, exist_paths, settings):
 
 def fit_order_initialization(
     model, data, exist_paths, *, lambda1, lambda2, max_iter, h_tol, rho_max,
-    fit_without_paths=False,
+    fit_without_paths=False, loss_type="l2", penalty="l1", mcp_delta=0.2,
 ):
     """Fit the unpruned NOTEARS MLP with the reverse-path mask.
 
@@ -209,6 +241,11 @@ def fit_order_initialization(
     settings = dict(lambda1=lambda1, lambda2=lambda2, max_iter=max_iter,
                     h_tol=h_tol, rho_max=rho_max,
                     derivative_samples=nonlinear_derivative.DERIVATIVE_SAMPLES)
+    if loss_type != "l2":
+        # Only non-default losses enter the key, so existing L2 caches stay valid.
+        settings["loss_type"] = loss_type
+    if penalty != "l1":
+        settings.update(penalty=penalty, mcp_delta=mcp_delta)
     key = _init_cache_key(model, data, exist_paths, settings)
     INIT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_file = INIT_CACHE_DIR / f"{key}.pt"
@@ -221,10 +258,11 @@ def fit_order_initialization(
             return cached["W_init"], cached["success"]
         reverse_mask = linear._reverse_order_mask(data.shape[1], exist_paths) if len(exist_paths) else None
         W_init, success = _fit(
-            model, data, data_loss=squared_loss,
+            model, data, data_loss=data_loss_for(loss_type),
             lambda1=lambda1, lambda2=lambda2, tau=0.0, priors={},
             w_threshold=0.0, sharpness=50.0, epsilon=0.1, compare=False,
             max_iter=max_iter, h_tol=h_tol, rho_max=rho_max, reverse_mask=reverse_mask,
+            penalty=penalty, mcp_delta=mcp_delta,
         )
         temporary = cache_file.with_suffix(".tmp")
         torch.save({"state_dict": model.state_dict(), "W_init": W_init, "success": success}, temporary)
@@ -252,6 +290,9 @@ def notears_nonlinear(
     revive_dead_targets=False,
     revive_tol=1e-3,
     revive_info=None,
+    loss_type="l2",
+    penalty="l1",
+    mcp_delta=0.2,
 ):
     """Fit Soft NOTEARS in place, optionally warm-started by an order-guided fit.
 
@@ -278,14 +319,16 @@ def notears_nonlinear(
             raise ValueError(f"{name} must be finite and nonnegative")
     priors = {} if prior_knowledge is None else prior_knowledge
     options = dict(
-        data_loss=squared_loss, lambda1=lambda1, lambda2=lambda2,
+        data_loss=data_loss_for(loss_type), lambda1=lambda1, lambda2=lambda2,
         w_threshold=w_threshold, sharpness=sharpness, epsilon=epsilon,
         compare=compare, max_iter=max_iter, h_tol=h_tol, rho_max=rho_max,
+        penalty=penalty, mcp_delta=mcp_delta,
     )
     paths = priors.get("exist_path_pairs", [])
     W_init, init_success = fit_order_initialization(
         model, data, paths, lambda1=lambda1, lambda2=lambda2, max_iter=max_iter,
-        h_tol=h_tol, rho_max=rho_max,
+        h_tol=h_tol, rho_max=rho_max, loss_type=loss_type,
+        penalty=penalty, mcp_delta=mcp_delta,
     )
     centered = data - data.mean(dim=0)
     dead = dead_prior_targets(model, centered, priors, revive_tol)
@@ -316,7 +359,8 @@ def experiment_parser(description, *, lambda1_default=0.01):
     parser.add_argument("-d", "--num_nodes", type=int, default=10)
     parser.add_argument("-e", "--num_edges_per_node", type=int, default=1)
     parser.add_argument("-g", "--graph_type", default="ER")
-    parser.add_argument("-l", "--loss_type", choices=("l2",), default="l2")
+    parser.add_argument("-l", "--loss_type", choices=tuple(DATA_LOSSES), default="l2",
+                        help="data fit: l2 (squared loss) or nv (per-node Gaussian NLL)")
     parser.add_argument("-m", "--sem_type", choices=("mlp", "mim", "gp", "gp-add"), default="gp")
     parser.add_argument("-p", "--prior_type", default="mix")
     parser.add_argument("-r", "--prior_rate", type=float, default=0.25)
@@ -326,9 +370,46 @@ def experiment_parser(description, *, lambda1_default=0.01):
     parser.add_argument("-tau", "--tau", type=float, default=1.0)
     parser.add_argument("--lambda1", type=float, default=lambda1_default)
     parser.add_argument("--lambda2", type=float, default=0.01)
+    parser.add_argument("--penalty", choices=SPARSITY_PENALTIES, default="l1",
+                        help="sparsity: l1 (mean |derivative|) or mcp (quasi-MCP on RMS edge strength)")
+    parser.add_argument("--mcp_delta", type=float, default=0.2,
+                        help="quasi-MCP delta; edges with RMS strength >= delta are not shrunk")
     parser.add_argument("--num_samples", type=int, default=2000)
     parser.add_argument("--output", type=Path)
     return parser
+
+
+HELDOUT_FRACTION = 0.2
+
+
+def heldout_split(num_samples, seed, fraction=HELDOUT_FRACTION):
+    """Seeded train / held-out sample indices for selecting lambda."""
+    order = np.random.default_rng(seed).permutation(num_samples)
+    num_test = int(round(fraction * num_samples))
+    return np.sort(order[num_test:]), np.sort(order[:num_test])
+
+
+def gaussian_nll(model, train, test):
+    """Per-sample Gaussian NLL of an MLP SEM (up to the constant d/2 log 2 pi).
+
+    Noise variances are estimated on the training split and the test split is
+    centered with the training mean, so nothing about the test split leaks in.
+    Returns the predictive NLL on test, the profile NLL 1/2 sum_j log MSE_j on
+    test (same formula as the nv training loss), and the per-node test MSEs.
+    """
+    mean = train.mean(dim=0)
+    train, test = train - mean, test - mean
+    with torch.no_grad():
+        variance = ((model(train) - train) ** 2).mean(dim=0)
+        test_mse = ((model(test) - test) ** 2).mean(dim=0)
+    predictive = 0.5 * (torch.log(variance) + test_mse / variance).sum()
+    profile = 0.5 * torch.log(test_mse).sum()
+    return predictive.item(), profile.item(), test_mse.tolist()
+
+
+def penalty_tag(args):
+    """Filename suffix for non-default sparsity penalties (empty for L1)."""
+    return "" if args.penalty == "l1" else f"_mcp_delta{args.mcp_delta}"
 
 
 def simulate_experiment(args):
@@ -375,7 +456,10 @@ def main():
         "prior_knowledge_perfect_l2": priors,
         "evaluation_status": {},
         "lambda1": args.lambda1,
-        "sparsity_regularizer": "mean_absolute_input_derivative",
+        "sparsity_regularizer": ("mean_absolute_input_derivative" if args.penalty == "l1"
+                                 else "quasi_mcp_rms_input_derivative"),
+        "penalty": args.penalty,
+        "mcp_delta": args.mcp_delta,
         "lambda2": args.lambda2,
         "tau": args.tau,
         "epsilon": args.epsilon,
@@ -387,7 +471,9 @@ def main():
         "revive_tol": args.revive_tol,
     }
     for label, with_prior in (
-        # ("no_prior_l2", False),  # no-prior comparison disabled for now
+        # The no-prior fit uses only the training split; its held-out NLL is
+        # the prior-free criterion for choosing lambda (shared by soft and hard).
+        ("no_prior_l2", False),
         ("prior_perfect_l2", True),
     ):
         print(f">>> Evaluation [{label}] <<<", flush=True)
@@ -402,24 +488,39 @@ def main():
                 compare=args.compare, return_initialization=True,
                 return_unthresholded=True,
                 revive_dead_targets=args.revive_dead_targets, revive_tol=args.revive_tol,
-                revive_info=revive_info,
+                revive_info=revive_info, loss_type=args.loss_type,
+                penalty=args.penalty, mcp_delta=args.mcp_delta,
             )
             results.update(revive_info)
             results["W_init"] = W_init.tolist()
             results["W_init_success"] = init_success
             results["sol_success_perfect_l2"] = success
         else:
+            train_index, test_index = heldout_split(len(X_std), args.seed)
             weights, _, unthresholded = notears_nonlinear(
-                model, X_std, lambda1=args.lambda1, lambda2=args.lambda2,
+                model, X_std[train_index], lambda1=args.lambda1, lambda2=args.lambda2,
                 w_threshold=args.w_threshold, return_unthresholded=True,
+                loss_type=args.loss_type, penalty=args.penalty, mcp_delta=args.mcp_delta,
             )
+            predictive, profile, test_mse = gaussian_nll(
+                model, torch.from_numpy(X_std[train_index]), torch.from_numpy(X_std[test_index])
+            )
+            results.update({
+                "heldout_fraction": HELDOUT_FRACTION,
+                f"nll_heldout_{label}": predictive,
+                f"nll_heldout_profile_{label}": profile,
+                f"mse_heldout_per_node_{label}": test_mse,
+            })
         results[f"running_time_{label}"] = time.perf_counter() - start
         results[f"W_est_{label}"] = weights.tolist()
         results[f"W_est_unthresholded_{label}"] = unthresholded.tolist()
         results[f"h_est_{label}"] = float(linear._h(weights)[0])
         with torch.no_grad():
-            data = torch.from_numpy(X_std)
-            results[f"loss_{label}"] = squared_loss(model(data), data).item()
+            # Training-fit NLL on the samples this fit actually used.
+            data = torch.from_numpy(X_std if with_prior else X_std[train_index])
+            data = data - data.mean(dim=0)
+            results[f"loss_{label}"] = data_loss_for(args.loss_type)(model(data), data).item()
+            results[f"nll_train_{label}"] = nv_loglik_loss(model(data), data).item()
         results[f"constraint_values_{label}"] = linear.evaluate_prior_values(
             weights, priors, args.w_threshold, args.compare, nofloor=True
         )
@@ -443,8 +544,8 @@ def main():
             f"nonlinear_{args.prior_type}_{args.graph_type}{args.num_edges_per_node}_"
             f"d{d}_{args.sem_type}_n{args.num_samples}_rate{args.prior_rate}_"
             f"epsilon{args.epsilon}_seed{args.seed}_tau{args.tau}_{mode}_"
-            f"derivative_threshold{args.w_threshold}_l2_unit_noise_lambda1{args.lambda1}_"
-            f"lambda2{args.lambda2}_derivative_order_init"
+            f"derivative_threshold{args.w_threshold}_{args.loss_type}_unit_noise_lambda1{args.lambda1}_"
+            f"lambda2{args.lambda2}{penalty_tag(args)}_derivative_order_init"
             f"{'_revive' if args.revive_dead_targets else ''}.json"
         )
         output = Path(__file__).resolve().parent.parent / f"nonlinear_{args.prior_type}_order_init" / filename
