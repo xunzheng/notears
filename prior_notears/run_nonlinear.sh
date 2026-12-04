@@ -51,7 +51,8 @@ wait_for_one() {
 SEEDS=({0..9})
 # NODE_COUNTS=(10 20 30 40 50)
 # d10 n1000 lambda2=0.01 is already done (seeds 0-9); add 10 back to rerun it.
-NODE_COUNTS=(40)
+# masked = paper Soft baseline. Done: expm d10/d40 (trials/), gate d10/d40 (ablation).
+NODE_COUNTS=(10 20 30 40 50)
 GRAPH_SETTINGS=(
     # "ER:1"
     "ER:2"
@@ -77,7 +78,27 @@ PRIOR_TYPES=(
     # mix
 )
 PRIOR_RATES=(0.5)
-EPSILONS=(0.05)
+# Exist-path strength:
+#   masked: PE-NOTEARS [1110] constraint b(W) * ReLU(eps - sum_{k=1}^d |W|^k),
+#           edge threshold eps0 = W_THRESHOLD (same t as hard), path threshold
+#           eps = 10, gamma = TAU = 1 (paper defaults). The paper's Soft baseline.
+#   gate:   length-neutral gated walks, same constraint as NoCurl hard (ablation;
+#           ends with long weak cycles at d40, see NOTES_hard_pipeline.md).
+#   expm:   softplus + expm, nofloor (earlier Soft variant).
+PATH_MEASURE="${PATH_MEASURE:-masked}"
+GATE_SHARPNESS="${GATE_SHARPNESS:-100}"
+# Gate switch point c (> derivative threshold 0.2 so sub-threshold edges give G ~ 0).
+GATE_CENTER="${GATE_CENTER:-0.25}"
+if [[ "${PATH_MEASURE}" == gate ]]; then
+    # R counts gated paths (each on-edge ~1), so require nearly one full path.
+    EPSILONS=(0.9)
+elif [[ "${PATH_MEASURE}" == masked ]]; then
+    # Path threshold of [1110] (default 10); the mask b(W) switches a pair off
+    # once a thresholded path exists, so a large eps keeps sufficiency.
+    EPSILONS=(10)
+else
+    EPSILONS=(0.05)
+fi
 # Sparsity: l1 (mean |derivative|) or mcp (quasi-MCP of Deng et al. 2024 on the
 # RMS edge strength). lambda 0.035 = same slope at 0 as L1; d10 seed0 smoke
 # tests ruled out 0.1 (worse F1 and held-out NLL) and hence 0.19.
@@ -109,6 +130,14 @@ if [[ "${REVIVE_DEAD_TARGETS}" == 1 ]]; then
     extra_args+=(--revive_dead_targets)
     revive_tag="_revive"
 fi
+measure_tag=""
+extra_args+=(--path_measure "${PATH_MEASURE}")
+if [[ "${PATH_MEASURE}" == gate ]]; then
+    extra_args+=(--gate_sharpness "${GATE_SHARPNESS}" --gate_center "${GATE_CENTER}")
+    measure_tag="_gate_s${GATE_SHARPNESS}_c${GATE_CENTER}"
+elif [[ "${PATH_MEASURE}" == masked ]]; then
+    measure_tag="_masked"
+fi
 penalty_tag=""
 if [[ "${PENALTY}" == mcp ]]; then
     extra_args+=(--penalty mcp --mcp_delta "${MCP_DELTA}")
@@ -120,7 +149,7 @@ run_experiment() {
     local output_dir="${PROJECT_ROOT}/nonlinear_${prior_type}_order_init"
     local stem="nonlinear_order_init_${prior_type}_${graph_type}${edge_factor}_d${d}_${sem_type}_n${num_samples}"
     stem+="_rate${prior_rate}_epsilon${epsilon}_seed${seed}_tau${TAU}_threshold${W_THRESHOLD}"
-    stem+="_${mode}_${LOSS_TYPE}_unit_noise_lambda1${lambda1}_lambda2${lambda2}${penalty_tag}_derivative${revive_tag}"
+    stem+="_${mode}_${LOSS_TYPE}_unit_noise_lambda1${lambda1}_lambda2${lambda2}${penalty_tag}_derivative${revive_tag}${measure_tag}"
     local log_dir="${output_dir}/log"
     local result_file="${output_dir}/${stem}.json"
     local log_file="${log_dir}/${stem}.log"

@@ -1,11 +1,11 @@
 """Nonlinear NOTEARS with NoCurl potentials and structural priors."""
 
 from functools import partial
+import time
 
 import networkx as nx
 import numpy as np
 import torch
-from scipy.special import expit
 
 from notears.nonlinear import NotearsMLP
 from prior_notears import linear_nocurl_joint_order_repair as linear_nocurl
@@ -13,51 +13,9 @@ from prior_notears import utils
 from prior_notears.lbfgsb_scipy import LBFGSBScipy
 from prior_notears.nonlinear_derivative import predict_and_derivative_adjacency, sparsity_penalty
 from prior_notears.nonlinear_order_init import (
-    data_loss_for, fit_order_initialization, nv_loglik_loss, reinitialize_nodes,
+    _gate_paths, data_loss_for, fit_order_initialization, nv_loglik_loss, reinitialize_nodes,
 )
 from prior_notears.repair_nocurl_order import repair_p0
-
-
-
-def _gate_paths(W, w_thres, path_pairs, coefficient=None, gate_sharpness=100.0,
-                gate_center=None):
-    """Length-neutral path strength R = (I - G)^{-1} - I.
-
-    G_ij = (sigmoid(s (W_ij^2 - t^2)) - sigmoid(-s t^2)) / (1 - sigmoid(-s t^2))
-    is a gate with G(0) = 0 and G(inf) = 1, so every edge counts as either
-    "on" or "off" regardless of its magnitude. R_ij sums gate products over all
-    i -> j paths without the 1/k! weights of expm, so a long chain of on-edges
-    satisfies a constraint as easily as a direct shortcut. Under a fixed
-    NoCurl order G is strictly triangular (nilpotent) and I - G is invertible.
-
-    gate_center (c, default t) sets where the gate switches: the formula uses
-    c in place of t. With c = t an edge exactly at the evaluation threshold
-    already has G ~ 0.5, so many sub-threshold paths can add up to R >= eps
-    although no path survives thresholding. Choosing c > t makes sub-threshold
-    edges contribute G ~ 0, so R >= eps requires a path of edges above t.
-    """
-    W = np.asarray(W, dtype=float)
-    if len(path_pairs) == 0:
-        return np.empty(0) if coefficient is None else (np.empty(0), np.zeros(W.size))
-    s = gate_sharpness
-    c = w_thres if gate_center is None else gate_center
-    mask = (W != 0).astype(float)
-    sig = expit(s * (W * W - c * c))
-    floor = expit(-s * c * c)
-    scale = 1.0 / (1.0 - floor)
-    G = mask * (sig - floor) * scale
-    eye = np.eye(len(W))
-    N = np.linalg.inv(eye - G)
-    R = N - eye
-    values = np.array([R[i, j] for i, j in path_pairs])
-    if coefficient is None:
-        return values
-    C = np.zeros_like(W)
-    for k, (i, j) in enumerate(path_pairs):
-        C[i, j] += coefficient[k]
-    grad_G = N.T @ C @ N.T
-    grad_W = grad_G * mask * scale * s * sig * (1 - sig) * (2.0 * W)
-    return values, grad_W.reshape(-1)
 
 
 class _PriorConstraints:
@@ -320,9 +278,21 @@ def notears_nonlinear(
     max_iter=100, h_tol=1e-8, rho_max=1e16, weight_bound=None,
     revive_dead_targets=False, revive_tol=1e-3, loss_type="l2",
     penalty="l1", mcp_delta=0.2,
+    order=None, theta_init="order_fit", init_seed=None,
     return_initialization=False,
 ):
-    """Fit an order-guided MLP, repair its potential, then refit with NoCurl."""
+    """Order-based NoCurl fit with structural priors.
+
+    Step 1 (order): the causal order is `order` (e.g. RESIT's, earliest node
+    first) if given, otherwise the reachability order of our own order-guided
+    MLP initialization. Either way it is repaired to respect every prior.
+    Step 2 (theta_init="order_fit"): a default-initialized NOTEARS-MLP is fitted
+    under the order mask without priors (the order makes it acyclic, so this is
+    one plain L-BFGS fit). Step 3: the prior constraints are added and the
+    augmented Lagrangian is warm-started from the step-2 solution.
+    theta_init="projected" is the earlier variant that instead projects the
+    step-1 initialization weights onto the order (only with our own order).
+    """
     data = torch.as_tensor(X, dtype=torch.get_default_dtype(), device="cpu")
     if data.ndim != 2 or min(data.shape) < 1 or not torch.isfinite(data).all():
         raise ValueError("X must be a finite, nonempty sample-by-node matrix")
@@ -343,37 +313,98 @@ def notears_nonlinear(
     if len(dims) < 2 or dims[0] != d or dims[-1] != 1 or any(width < 1 for width in dims):
         raise ValueError("dims must start with the number of nodes and end in 1")
     priors = {} if prior_knowledge is None else prior_knowledge
+    if theta_init not in ("order_fit", "projected"):
+        raise ValueError("theta_init must be 'order_fit' or 'projected'")
+    if order is not None and theta_init == "projected":
+        raise ValueError("theta_init='projected' needs our own initialization order")
 
     exist_paths = priors.get("exist_path_pairs", [])
-    initial_model = NotearsMLP(dims, bias=bias)
-    W_init_raw, init_success = fit_order_initialization(
-        initial_model, data, exist_paths,
-        lambda1=lambda1, lambda2=lambda2, max_iter=max_iter,
-        h_tol=h_tol, rho_max=rho_max, fit_without_paths=True, loss_type=loss_type,
-        penalty=penalty, mcp_delta=mcp_delta,
-    )
-    W_init = np.where(W_init_raw >= w_threshold, W_init_raw, 0.0)
-    graph = nx.from_numpy_array(W_init != 0, create_using=nx.DiGraph)
-    closure = nx.transitive_closure(graph, reflexive=None)
-    reachability = nx.to_numpy_array(closure, nodelist=range(d), dtype=int)
-    p_original = linear_nocurl.potential_from_connectivity(reachability)
-    # Thresholded reachability gives the primary order; the unthresholded
-    # initialization only orders nodes whose potentials tie.
-    p_tiebroken = _break_potential_ties(p_original, W_init_raw)
     required_order = [*priors.get("exist_edge_pairs", []), *exist_paths]
+    fit_kwargs = dict(op=op, tau=tau, lambda1=lambda1, lambda2=lambda2,
+                      w_threshold=w_threshold, sharpness=sharpness, epsilon=epsilon,
+                      compare=compare, max_iter=max_iter, h_tol=h_tol, rho_max=rho_max,
+                      path_measure=path_measure, gate_sharpness=gate_sharpness,
+                      gate_center=gate_center, loss_type=loss_type,
+                      penalty=penalty, mcp_delta=mcp_delta)
+
+    # ---- Step 1: causal order -------------------------------------------
+    start = time.perf_counter()
+    order_info = {}
+    if order is None:
+        order_source = "init"
+        initial_model = NotearsMLP(dims, bias=bias)
+        W_init_raw, init_success = fit_order_initialization(
+            initial_model, data, exist_paths,
+            lambda1=lambda1, lambda2=lambda2, max_iter=max_iter,
+            h_tol=h_tol, rho_max=rho_max, fit_without_paths=True, loss_type=loss_type,
+            penalty=penalty, mcp_delta=mcp_delta,
+        )
+        W_init = np.where(W_init_raw >= w_threshold, W_init_raw, 0.0)
+        graph = nx.from_numpy_array(W_init != 0, create_using=nx.DiGraph)
+        closure = nx.transitive_closure(graph, reflexive=None)
+        reachability = nx.to_numpy_array(closure, nodelist=range(d), dtype=int)
+        p_original = linear_nocurl.potential_from_connectivity(reachability)
+        # Thresholded reachability gives the primary order; the unthresholded
+        # initialization only orders nodes whose potentials tie.
+        p_tiebroken = _break_potential_ties(p_original, W_init_raw)
+        order_info.update({
+            "W_order_estimation": W_init,
+            "W_order_estimation_unthresholded": W_init_raw,
+            "W_order_estimation_success": np.asarray(init_success),
+            "reachability_matrix": reachability,
+            "p_init_original": p_original,
+        })
+    else:
+        order_source = "external"
+        order = [int(v) for v in order]
+        if sorted(order) != list(range(d)):
+            raise ValueError("order must be a permutation of the node indices")
+        p_tiebroken = np.empty(d)
+        p_tiebroken[order] = np.arange(d, dtype=float)
+        initial_model = None
     p_repaired = repair_p0(p_tiebroken, required_order)
     # Only the order of p is used, so encode it as ranks 0..d-1: every
     # allowed direction then has a unit gap instead of a floating-point one.
     p_init = _rank_potentials(p_repaired)
+    causal_order = np.argsort(p_init, kind="stable")
+    order_repaired = bool(np.any(np.argsort(p_tiebroken, kind="stable") != causal_order))
+    if order_repaired:
+        print("Step 1: order repaired to respect the priors", flush=True)
+    time_order = time.perf_counter() - start
 
-    model = _NoCurlMLP(dims, bias, p_init, weight_bound, initial_model)
+    # ---- Step 2: fit under the order without priors ---------------------
+    start = time.perf_counter()
+    init_fit_history = []
+    init_fit_success = None
+    if theta_init == "order_fit":
+        with torch.random.fork_rng(devices=[]):
+            if init_seed is not None:
+                torch.manual_seed(init_seed)
+            default_model = NotearsMLP(dims, bias=bias)
+        model = _NoCurlMLP(dims, bias, p_init, weight_bound, default_model)
+        W_init_fit_raw, init_fit_success, init_fit_history = _fit_nocurl(
+            model, data, {}, **fit_kwargs
+        )
+        W_init_fit = np.where(W_init_fit_raw >= w_threshold, W_init_fit_raw, 0.0)
+        with torch.no_grad():
+            prediction = predict_and_derivative_adjacency(model, data)[0]
+            nll_init_fit = nv_loglik_loss(prediction, data).item()
+    else:
+        model = _NoCurlMLP(dims, bias, p_init, weight_bound, initial_model)
+        with torch.no_grad():
+            W_init_fit_raw = predict_and_derivative_adjacency(model, data)[1].numpy()
+        W_init_fit = np.where(W_init_fit_raw >= w_threshold, W_init_fit_raw, 0.0)
+        nll_init_fit = None
+    time_init_fit = time.perf_counter() - start
+
+    # ---- Step 3: add the prior constraints (warm-started AL) ------------
+    start = time.perf_counter()
     # A prior target whose MLP has collapsed (all incoming derivatives ~0)
     # makes its exist-path constraints active with zero gradient, so the AL
     # can never satisfy them. Optionally restart those nodes from the
     # default initialization.
     targets = sorted({int(j) for _, j in required_order})
-    with torch.no_grad():
-        W_projected = predict_and_derivative_adjacency(model, data)[1].numpy()
+    W_projected = W_init_fit_raw
     dead_targets = [j for j in targets if W_projected[:, j].max(initial=0.0) < revive_tol]
     revived = dead_targets if revive_dead_targets else []
     model.reinitialize_nodes(revived)
@@ -382,14 +413,10 @@ def notears_nonlinear(
         print(f"Dead prior targets (max incoming strength < {revive_tol}): {dead_targets}; "
               f"{'revived' if revived else 'not revived'}", flush=True)
     unthresholded, success, al_history = _fit_nocurl(
-        model, data, priors, op=op, tau=tau, lambda1=lambda1, lambda2=lambda2,
-        w_threshold=w_threshold, sharpness=sharpness, epsilon=epsilon,
-        compare=compare, max_iter=max_iter, h_tol=h_tol, rho_max=rho_max,
-        path_measure=path_measure, gate_sharpness=gate_sharpness, gate_center=gate_center,
-        revive_dead_targets=revive_dead_targets, revive_tol=revive_tol,
-        revive_counts=revive_counts, loss_type=loss_type,
-        penalty=penalty, mcp_delta=mcp_delta,
+        model, data, priors, revive_dead_targets=revive_dead_targets,
+        revive_tol=revive_tol, revive_counts=revive_counts, **fit_kwargs,
     )
+    time_al = time.perf_counter() - start
     weights = unthresholded.copy()
     weights[weights < w_threshold] = 0
     if op == "hard" and any(len(pairs) for pairs in priors.values()):
@@ -403,14 +430,30 @@ def notears_nonlinear(
             prediction = predict_and_derivative_adjacency(model, data)[0]
             nll_train = nv_loglik_loss(prediction, data).item()
             loss_train = data_loss_for(loss_type)(prediction, data).item()
+        init_satisfied, init_percentage = (
+            utils.evaluate_prior_knowledge(W_init_fit, priors)
+            if any(len(pairs) for pairs in priors.values()) else (0, 100.0)
+        )
         return weights, success, {
             "nll_train": nll_train,
             "loss_train": loss_train,
-            "W_init": W_init,
-            "W_init_unthresholded": W_init_raw,
-            "W_init_success": np.asarray(init_success),
-            "reachability_matrix": reachability,
-            "p_init_original": p_original,
+            "order_source": order_source,
+            "theta_init": theta_init,
+            "causal_order": causal_order,
+            "order_repaired_for_priors": order_repaired,
+            **order_info,
+            # Step 2: the warm start of the AL (order-masked fit without priors
+            # for theta_init="order_fit"; projected step-1 weights otherwise).
+            "W_init": W_init_fit,
+            "W_init_unthresholded": W_init_fit_raw,
+            "W_init_success": init_fit_success,
+            "W_init_satisfied": init_satisfied,
+            "W_init_satisfied_percentage": init_percentage,
+            "nll_train_init": nll_init_fit,
+            "init_fit_history": init_fit_history,
+            "running_time_order": time_order,
+            "running_time_init_fit": time_init_fit,
+            "running_time_al": time_al,
             "p_init_tiebroken": p_tiebroken,
             "p_init_repaired": p_repaired,
             "p_init": model.fixed_phi.numpy().copy(),
@@ -430,10 +473,16 @@ def notears_nonlinear(
     return weights, success
 
 
+def pipeline_tag(args):
+    """Filename tag of the order source and theta initialization ('' = earlier default)."""
+    if args.order_source == "init" and args.theta_init == "projected":
+        return ""
+    return f"_order{args.order_source}_{args.theta_init}"
+
+
 def main():
     import json
     from pathlib import Path
-    import time
 
     from prior_notears.nonlinear_order_init import (
         experiment_parser, penalty_tag, simulate_experiment,
@@ -449,9 +498,33 @@ def main():
     parser.add_argument("--revive_dead_targets", action="store_true",
                         help="re-initialize prior targets whose MLP collapsed to ~0 before the AL fit")
     parser.add_argument("--revive_tol", type=float, default=1e-3)
+    parser.add_argument("--order_source", choices=("init", "resit"), default="init",
+                        help="step-1 causal order: our order-guided initialization or a RESIT result")
+    parser.add_argument("--order_file", type=Path, default=None,
+                        help="RESIT result JSON of the same data set (for --order_source resit)")
+    parser.add_argument("--theta_init", choices=("order_fit", "projected"), default="order_fit",
+                        help="order_fit: default MLP fitted under the order without priors; "
+                             "projected: earlier variant projecting the step-1 weights")
     args = parser.parse_args()
     torch.set_default_dtype(torch.float64)
     B_true, W_true, X, X_std, priors = simulate_experiment(args)
+
+    order = None
+    order_extra = {}
+    if args.order_source == "resit":
+        if args.order_file is None:
+            parser.error("--order_source resit needs --order_file")
+        resit = json.loads(args.order_file.read_text())
+        # The order must come from the same simulated data set and priors.
+        if (not np.array_equal(np.asarray(resit["B_true"]), B_true)
+                or resit.get("prior_knowledge_perfect_l2") != json.loads(json.dumps(priors))):
+            raise ValueError(f"{args.order_file} does not match this data set / prior set")
+        order = resit["causal_order_prior_perfect_resit"]
+        order_extra = {
+            "order_file": str(args.order_file),
+            "resit_causal_order": order,
+            "running_time_order_resit": resit.get("running_time_prior_perfect_resit"),
+        }
 
     start = time.perf_counter()
     weights, success, initialization = notears_nonlinear(
@@ -461,6 +534,7 @@ def main():
         gate_sharpness=args.gate_sharpness, gate_center=args.gate_center,
         revive_dead_targets=args.revive_dead_targets, revive_tol=args.revive_tol,
         loss_type=args.loss_type, penalty=args.penalty, mcp_delta=args.mcp_delta,
+        order=order, theta_init=args.theta_init, init_seed=args.seed,
         return_initialization=True,
     )
     elapsed = time.perf_counter() - start
@@ -489,8 +563,11 @@ def main():
         "revive_tol": args.revive_tol,
         "edge_strength": "rms_input_derivative",
         "w_threshold": args.w_threshold,
-        "first_layer_initialization": "order_init_projected_weights",
-        "order_initialization": "nonlinear_order_init",
+        "first_layer_initialization": ("order_masked_fit_without_priors"
+                                       if args.theta_init == "order_fit"
+                                       else "order_init_projected_weights"),
+        "order_initialization": ("resit" if args.order_source == "resit"
+                                 else "nonlinear_order_init"),
         "potential_optimization": "fixed",
         f"W_est_{label}": weights.tolist(),
         f"sol_success_{label}": success,
@@ -503,6 +580,11 @@ def main():
         key: value.tolist() if isinstance(value, np.ndarray) else value
         for key, value in initialization.items()
     })
+    results.update(order_extra)
+    results["order_source"] = args.order_source
+    # Step-2 result evaluated like the final estimate (the "prior only in the
+    # order" ablation when theta_init=order_fit).
+    results["acc_init"] = utils.count_accuracy(B_true, initialization["W_init"] != 0)
 
     output = args.output
     if output is None:
@@ -511,7 +593,7 @@ def main():
             f"nonlinear_nocurl_{args.prior_type}_{args.graph_type}{args.num_edges_per_node}_"
             f"d{args.num_nodes}_{args.sem_type}_n{args.num_samples}_rate{args.prior_rate}_"
             f"epsilon{args.epsilon}_seed{args.seed}_tau{args.tau}_{mode}_"
-            f"derivative_threshold{args.w_threshold}_{args.loss_type}_unit_noise_lambda1{args.lambda1}_lambda2{args.lambda2}{penalty_tag(args)}_mlp_derivative_order_init_fixed_p.json"
+            f"derivative_threshold{args.w_threshold}_{args.loss_type}_unit_noise_lambda1{args.lambda1}_lambda2{args.lambda2}{penalty_tag(args)}_mlp_derivative_order_init_fixed_p{pipeline_tag(args)}.json"
         )
         root = Path(__file__).resolve().parent.parent
         output = root / f"nonlinear_nocurl_{args.prior_type}" / filename

@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import scipy.linalg
 import torch
+from scipy.special import expit
 
 from notears.nonlinear import NotearsMLP, squared_loss
 from prior_notears import linear_order_init as linear
@@ -48,23 +49,156 @@ def data_loss_for(loss_type):
         raise ValueError(f"loss_type must be one of {sorted(DATA_LOSSES)}") from None
 
 
-def _soft_prior_terms(priors, w_threshold, sharpness, compare):
+def _gate_paths(W, w_thres, path_pairs, coefficient=None, gate_sharpness=100.0,
+                gate_center=None, walk_series=False):
+    """Length-neutral path strength R = (I - G)^{-1} - I.
+
+    G_ij = (sigmoid(s (W_ij^2 - t^2)) - sigmoid(-s t^2)) / (1 - sigmoid(-s t^2))
+    is a gate with G(0) = 0 and G(inf) = 1, so every edge counts as either
+    "on" or "off" regardless of its magnitude. R_ij sums gate products over all
+    i -> j paths without the 1/k! weights of expm, so a long chain of on-edges
+    satisfies a constraint as easily as a direct shortcut. Under a fixed
+    NoCurl order G is strictly triangular (nilpotent) and I - G is invertible.
+
+    gate_center (c, default t) sets where the gate switches: the formula uses
+    c in place of t. With c = t an edge exactly at the evaluation threshold
+    already has G ~ 0.5, so many sub-threshold paths can add up to R >= eps
+    although no path survives thresholding. Choosing c > t makes sub-threshold
+    edges contribute G ~ 0, so R >= eps requires a path of edges above t.
+
+    walk_series=True uses R = sum_{k=1}^{d-1} G^k instead (walks of length
+    < d). On a DAG this equals (I - G)^{-1} - I exactly, but it stays finite
+    when the current W has cycles (Soft NOTEARS iterates are not acyclic
+    until the acyclicity penalty converges, and I - G may then be singular).
+    Shared by Soft (walk_series=True) and NoCurl hard (fixed order, inverse).
+    """
+    W = np.asarray(W, dtype=float)
+    if len(path_pairs) == 0:
+        return np.empty(0) if coefficient is None else (np.empty(0), np.zeros(W.size))
+    s = gate_sharpness
+    c = w_thres if gate_center is None else gate_center
+    mask = (W != 0).astype(float)
+    sig = expit(s * (W * W - c * c))
+    floor = expit(-s * c * c)
+    scale = 1.0 / (1.0 - floor)
+    G = mask * (sig - floor) * scale
+    d = len(W)
+    eye = np.eye(d)
+    if walk_series:
+        R = np.zeros_like(G)
+        power = eye
+        for _ in range(1, d):
+            power = power @ G
+            R += power
+    else:
+        N = np.linalg.inv(eye - G)
+        R = N - eye
+    values = np.array([R[i, j] for i, j in path_pairs])
+    if coefficient is None:
+        return values
+    C = np.zeros_like(W)
+    for k, (i, j) in enumerate(path_pairs):
+        C[i, j] += coefficient[k]
+    if walk_series:
+        # d/dG sum_k <C, G^k> = sum_k sum_{a<k} (G^T)^a C (G^T)^{k-1-a},
+        # accumulated with T_1 = C, T_{k+1} = G^T T_k + C (G^T)^k.
+        Gt = G.T
+        term, power, grad_G = C.copy(), eye, C.copy()
+        for _ in range(2, d):
+            power = power @ Gt
+            term = Gt @ term + C @ power
+            grad_G += term
+    else:
+        grad_G = N.T @ C @ N.T
+    grad_W = grad_G * mask * scale * s * sig * (1 - sig) * (2.0 * W)
+    return values, grad_W.reshape(-1)
+
+
+def _masked_paths(W, w_thres, path_pairs, epsilon):
+    """Binary-masked path-existence loss of PE-NOTEARS ([1110], Eqs. 12, 15, 16, 18).
+
+    p(W) = sum_{k=1}^d |W|^k,
+    b(W) = I( sum_{k=1}^d I(|W| >= eps0)^k == 0 )  (no thresholded path yet),
+    loss = sum_{(i,j) in pairs} b_ij * ReLU(epsilon - p_ij).
+    w_thres is the edge threshold eps0 and epsilon the path threshold. b has
+    zero derivative almost everywhere, so the gradient is -b_ij * dp_ij/dW on
+    pairs with p_ij < epsilon. Return (value, gradient shaped (W.size,)).
+    """
+    W = np.asarray(W, dtype=float)
+    if len(path_pairs) == 0:
+        return 0.0, np.zeros(W.size)
+    d = len(W)
+    A = np.abs(W)
+    adjacency = A >= w_thres
+    powers = [np.eye(d)]
+    p = np.zeros_like(A)
+    walk = np.eye(d, dtype=bool)
+    reachable = np.zeros((d, d), dtype=bool)
+    for _ in range(d):
+        powers.append(powers[-1] @ A)
+        p += powers[-1]
+        walk = walk @ adjacency
+        reachable |= walk
+    active = ~reachable & (p < epsilon)
+    value = float(sum(epsilon - p[i, j] for i, j in path_pairs if active[i, j]))
+    grad_p = np.zeros_like(A)
+    for i, j in path_pairs:
+        if active[i, j]:
+            grad_p[i, j] -= 1.0
+    # Reverse mode through P_k = P_{k-1} A and p = sum_k P_k.
+    grad_A = np.zeros_like(A)
+    grad_power = np.zeros_like(A)
+    for k in range(d, 0, -1):
+        grad_power += grad_p
+        grad_A += powers[k - 1].T @ grad_power
+        grad_power = grad_power @ A.T
+    return value, (grad_A * np.sign(W)).reshape(-1)
+
+
+def _masked_path_values(W, path_pairs):
+    """p_ij = sum_{k=1}^d |W|^k_ij for each pair (for logging)."""
+    A = np.abs(np.asarray(W, dtype=float))
+    p, power = np.zeros_like(A), np.eye(len(A))
+    for _ in range(len(A)):
+        power = power @ A
+        p += power
+    return [float(p[i, j]) for i, j in path_pairs]
+
+
+# expm: softplus + expm (Soft baseline); gate: gated walks (same constraint as
+# NoCurl hard); masked: PE-NOTEARS binary-masked ReLU(epsilon - sum |W|^k).
+PATH_MEASURES = ("expm", "gate", "masked")
+
+
+def _soft_prior_terms(priors, w_threshold, sharpness, compare,
+                      path_measure="expm", gate_sharpness=100.0, gate_center=None):
     forbid = (
         ("forbid_edge_pairs", linear._forbid_edges),
         ("forbid_path_pairs", linear._forbid_paths),
         ("forbid_trek_pairs", linear._forbid_trek),
     )
+    if path_measure == "gate":
+        exist_path_fn = partial(_gate_paths, gate_sharpness=gate_sharpness,
+                                gate_center=gate_center, walk_series=True)
+    elif path_measure in ("expm", "masked"):
+        # masked exist-path terms are added separately in evaluate().
+        exist_path_fn = partial(linear._exist_paths, sharpness=sharpness, nofloor=True)
+    else:
+        raise ValueError(f"path_measure must be one of {PATH_MEASURES}")
     exist = (
         ("exist_edge_pairs", linear._exist_edges),
-        ("exist_path_pairs", partial(linear._exist_paths, sharpness=sharpness, nofloor=True)),
+        ("exist_path_pairs", exist_path_fn),
         ("exist_trek_pairs", partial(linear._exist_trek, sharpness=sharpness)),
     )
     equalities = [(fn, priors[key]) for key, fn in forbid if len(priors.get(key, []))]
     inequalities = [
         (fn, priors[key]) for key, fn in exist
-        if len(priors.get(key, [])) and (not compare or key != "exist_path_pairs")
+        if len(priors.get(key, []))
+        and ((not compare and path_measure != "masked") or key != "exist_path_pairs")
     ]
     compare_paths = priors.get("exist_path_pairs", []) if compare else []
+    masked_paths = (priors.get("exist_path_pairs", [])
+                    if path_measure == "masked" and not compare else [])
 
     def evaluate(weights, epsilon):
         value = 0.0
@@ -80,6 +214,10 @@ def _soft_prior_terms(priors, w_threshold, sharpness, compare):
             gradient += derivative
         if len(compare_paths):
             term, derivative = linear._exist_paths2(weights, w_threshold, compare_paths)
+            value += term
+            gradient += derivative
+        if len(masked_paths):
+            term, derivative = _masked_paths(weights, w_threshold, masked_paths, epsilon)
             value += term
             gradient += derivative
         return value, gradient.reshape(weights.shape)
@@ -100,8 +238,10 @@ def _reverse_path_term(weights, reverse_mask):
 
 def _fit(model, data, *, data_loss, lambda1, lambda2, tau, priors, w_threshold,
          sharpness, epsilon, compare, max_iter, h_tol, rho_max, reverse_mask=None,
-         penalty="l1", mcp_delta=0.2):
-    prior = _soft_prior_terms(priors, w_threshold, sharpness, compare)
+         penalty="l1", mcp_delta=0.2, path_measure="expm", gate_sharpness=100.0,
+         gate_center=None):
+    prior = _soft_prior_terms(priors, w_threshold, sharpness, compare,
+                              path_measure, gate_sharpness, gate_center)
     optimizer = LBFGSBScipy(model.parameters())
     rho, alpha, previous_h = 1.0, 0.0, np.inf
 
@@ -293,6 +433,9 @@ def notears_nonlinear(
     loss_type="l2",
     penalty="l1",
     mcp_delta=0.2,
+    path_measure="expm",
+    gate_sharpness=100.0,
+    gate_center=None,
 ):
     """Fit Soft NOTEARS in place, optionally warm-started by an order-guided fit.
 
@@ -324,6 +467,8 @@ def notears_nonlinear(
         compare=compare, max_iter=max_iter, h_tol=h_tol, rho_max=rho_max,
         penalty=penalty, mcp_delta=mcp_delta,
     )
+    prior_options = dict(path_measure=path_measure, gate_sharpness=gate_sharpness,
+                         gate_center=gate_center)
     paths = priors.get("exist_path_pairs", [])
     W_init, init_success = fit_order_initialization(
         model, data, paths, lambda1=lambda1, lambda2=lambda2, max_iter=max_iter,
@@ -339,7 +484,7 @@ def notears_nonlinear(
               f"{'revived' if revived else 'not revived'}", flush=True)
     if revive_info is not None:
         revive_info.update(dead_prior_targets=dead, revived_prior_targets=revived)
-    weights, success = _fit(model, centered, tau=tau, priors=priors, **options)
+    weights, success = _fit(model, centered, tau=tau, priors=priors, **options, **prior_options)
     unthresholded = weights.copy() if return_unthresholded else None
     weights[weights < w_threshold] = 0
     result = (weights, success)
@@ -412,6 +557,16 @@ def penalty_tag(args):
     return "" if args.penalty == "l1" else f"_mcp_delta{args.mcp_delta}"
 
 
+def gate_tag(args):
+    """Filename suffix for the exist-path measure (empty for expm)."""
+    if getattr(args, "path_measure", "expm") == "masked":
+        return "_masked"
+    if getattr(args, "path_measure", "expm") != "gate":
+        return ""
+    center = args.w_threshold if args.gate_center is None else args.gate_center
+    return f"_gate_s{args.gate_sharpness:g}_c{center:g}"
+
+
 def simulate_experiment(args):
     from sklearn.preprocessing import StandardScaler
 
@@ -443,6 +598,14 @@ def main():
     parser.add_argument("--revive_dead_targets", action="store_true",
                         help="re-initialize prior targets whose MLP collapsed, once before the soft fit")
     parser.add_argument("--revive_tol", type=float, default=1e-3)
+    parser.add_argument("--path_measure", choices=PATH_MEASURES, default="expm",
+                        help="exist-path strength: expm (softplus + expm, as in the Soft "
+                             "baseline), gate (length-neutral gated walks, as in NoCurl hard) "
+                             "or masked (PE-NOTEARS b(W) * ReLU(epsilon - sum_k |W|^k); "
+                             "edge threshold = --w_threshold, path threshold = --epsilon)")
+    parser.add_argument("--gate_sharpness", type=float, default=100.0)
+    parser.add_argument("--gate_center", type=float, default=None,
+                        help="gate switch point c (default: the derivative threshold t)")
     args = parser.parse_args()
     torch.set_default_dtype(torch.float64)
     B_true, W_true, X, X_std, priors = simulate_experiment(args)
@@ -469,6 +632,10 @@ def main():
         "w_threshold": args.w_threshold,
         "revive_dead_targets": args.revive_dead_targets,
         "revive_tol": args.revive_tol,
+        "path_measure": args.path_measure,
+        "gate_sharpness": args.gate_sharpness if args.path_measure == "gate" else None,
+        "gate_center": ((args.w_threshold if args.gate_center is None else args.gate_center)
+                        if args.path_measure == "gate" else None),
     }
     for label, with_prior in (
         # The no-prior fit uses only the training split; its held-out NLL is
@@ -490,6 +657,8 @@ def main():
                 revive_dead_targets=args.revive_dead_targets, revive_tol=args.revive_tol,
                 revive_info=revive_info, loss_type=args.loss_type,
                 penalty=args.penalty, mcp_delta=args.mcp_delta,
+                path_measure=args.path_measure, gate_sharpness=args.gate_sharpness,
+                gate_center=args.gate_center,
             )
             results.update(revive_info)
             results["W_init"] = W_init.tolist()
@@ -524,6 +693,18 @@ def main():
         results[f"constraint_values_{label}"] = linear.evaluate_prior_values(
             weights, priors, args.w_threshold, args.compare, nofloor=True
         )
+        if args.path_measure == "gate" and not args.compare and priors.get("exist_path_pairs"):
+            # Log the measure that was actually constrained (gated R, on the
+            # unthresholded estimate) instead of the expm values.
+            results[f"constraint_values_{label}"]["exist_path_pairs"] = _gate_paths(
+                unthresholded, args.w_threshold, priors["exist_path_pairs"],
+                gate_sharpness=args.gate_sharpness, gate_center=args.gate_center,
+                walk_series=True,
+            ).tolist()
+        if args.path_measure == "masked" and not args.compare and priors.get("exist_path_pairs"):
+            # Log p_ij = sum_k |W|^k_ij on the unthresholded estimate.
+            results[f"constraint_values_{label}"]["exist_path_pairs"] = _masked_path_values(
+                unthresholded, priors["exist_path_pairs"])
         satisfied, percentage = utils.evaluate_prior_knowledge(weights, priors)
         results[f"satisfied_{label}"] = satisfied
         results[f"satisfied_percentage_{label}"] = percentage
@@ -546,7 +727,7 @@ def main():
             f"epsilon{args.epsilon}_seed{args.seed}_tau{args.tau}_{mode}_"
             f"derivative_threshold{args.w_threshold}_{args.loss_type}_unit_noise_lambda1{args.lambda1}_"
             f"lambda2{args.lambda2}{penalty_tag(args)}_derivative_order_init"
-            f"{'_revive' if args.revive_dead_targets else ''}.json"
+            f"{'_revive' if args.revive_dead_targets else ''}{gate_tag(args)}.json"
         )
         output = Path(__file__).resolve().parent.parent / f"nonlinear_{args.prior_type}_order_init" / filename
     output.parent.mkdir(parents=True, exist_ok=True)
