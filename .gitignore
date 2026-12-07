@@ -102,3 +102,19 @@ venv.bak/
 
 # mypy
 .mypy_cache/
+
+# result folders
+linear_*/
+nonlinear_*/
+grid_search/
+
+# Pyfiles
+linear_single.py
+
+RoaDs/
+outputs/
+analysis_results/
+DAG-NoCurl/
+trials/linear_*/external/
+order_init_cache/
+order_init_cache/
