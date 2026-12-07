@@ -333,6 +333,39 @@ hard 的用时包括算 RESIT order 的时间。
    - (c) 关掉 revive → 排除 revive 的影响。
 4. 同时统计 d50 每个 rho 层级新加的错边数，确认"其他错边多"是不是也集中在大 rho 阶段。如果是，两个问题可以一起解决。
 
+### 2026-12-05：诊断结果和第一步改动（把门控换成瓶颈度量）
+
+- **诊断（第 2 步初始解，门控）：** d40、d50 上约 88% 的 prior 一开始不满足；只有 2–4% 是目标节点塌缩。被违反 prior 的最强 |∂R/∂W| 跨 6 个数量级（10% 分位约 1e-5，中位数约 0.01），22% 小于 1e-3；最佳路径上最弱的边中位数约 0.05。需要的乘子约与梯度成反比，所以 ρ 被推到 1e7 以上。结论：主因是门控在弱边上太平（假设 A）。
+- **改法：瓶颈（max-min，widest path）度量**，`nonlinear_nocurl.py --path_measure bottleneck --epsilon 0.25`，函数 `_bottleneck_paths`：
+  $$B_{ij}=\max_{P:\,i\leadsto j}\ \min_{(a,b)\in P}W_{ab},\qquad c_{ij}=\tau-B_{ij}\le0,\quad \tau=t+\delta=0.25$$
+  - $B_{ij}\ge t$ 当且仅当阈值化后 i 可达 j：严格等价，不需要标定 ε，没有 s、c；取 max 而不是求和，弱路径不会累加，环也没有收益。
+  - 梯度只落在最优路径的瓶颈边上，大小恒为 1；对第一层权重 u 有 $\nabla_u W=Qu/\sqrt{u^\top Qu}$，是 0 次齐次的，边再弱梯度也不变小（门控里的 $W^2$ 会让它随 u 线性趋于 0）。塌缩节点仍需 revive。
+  - 按支撑集的拓扑序做 DP；与暴力枚举一致，梯度与有限差分一致；d50、150 个 prior 时每次调用约 2 ms。
+  - AL（PHR）不变。
+- **smoke test（d10 seed 0）：** F1 0.625（门控 0.516），满足率 100%，最大 rho_i 1e5（门控 1e7），用时约 26 秒。
+- **测试用的 (d, seed)**（`run_nonlinear_nocurl.sh` 的 `RUN_PAIRS`，默认 `PATH_MEASURE=bottleneck`，文件名后缀 `_bottleneck`）：
+  - d50：1（blow-up）、8（F1 最差）、9（ρ 1e9 + 跳变）、2（对照）
+  - d40：5、8（大跳变）、2（ρ 1e8 + maxW 1.9）
+  - d30：2（ρ 1e9 + maxW 1.4）、8（对照）
+  - d20：3（F1 最差）、7（对照）
+  - d10：0（AL 选错路线）、9、6（ρ 1e7）、2（对照）
+- 看的指标：最大 rho_i、边数跳变、maxW、F1、FDR、满足率，与同一 seed 的门控结果对比。
+
+### 2026-12-06：硬 max-min 的结果，以及平滑 max 版本
+
+**硬 max-min 对比门控（15 个测试 seed，满足率都是 100%）：**
+- blow-up 消失：所有 seed 的 maxW ≤ 1.2。d50 seed 1 的 F1 从 0.507 提到 0.629，训练 NLL 从 2.45 降到 −6.89。
+- 边集在 ρ ≤ 1e2 时就定下来了；之后 ρ 继续推到 1e7–1e8，只是为了把约 1e-5 的残差压到 h_tol=1e-8（有 0.05 的余量，这一步其实不必要）。用时减少 20–60%。
+- F1：15 个 seed 合计 −0.015 ± 0.020（5 胜 9 负）；d50 +0.035（3/1），d40 −0.062（0/3），d20 −0.055（0/2），d10 −0.015（2/2）。SHD 平均 −3.6。
+- 原因：AL 新加的边（12 个 seed 合计，真边 / 捷径错边 / 其他错边）：门控 199 / 77 / 176，max-min 161 / 33 / 130。max-min 每个 prior 只推当前最强路径上的瓶颈边（贪心、最省边），找回的真边更少；d50 上少加错边的收益更大，d20、d40 上少找回真边的损失更大。
+
+**平滑 max 版本**（`--bottleneck_beta 50`，文件名后缀 `_bottleneck_b50`；`run_nonlinear_nocurl.sh` 默认 `BOTTLENECK_BETA=50`，`RUN_PAIRS` 不变）：
+$$b_v=\frac1\beta\log\sum_{u\to v}\exp\big(\beta\min(b_u,W_{uv})\big),\qquad c_{ij}=0.25-b_j\ (\text{从 }i\text{ 出发})$$
+- min 保持硬的，只把对路径的 max 换成 log-sum-exp。比最优路径弱约 1/β 以内的路径也能拿到梯度。
+- 不归一化的 LSE 会高估，每个节点最多高估 log(入边数)/β。在硬 max-min 的 d40、d50 解上实测：β=50 时最多 +0.022，小于余量 0.05，所以阈值化后仍然满足。归一化的 LSE 低估太多（β=50 时中位数 −0.08），不采用。
+- 实现：用 torch autograd 计算梯度；β=1e5 时与硬版本一致；梯度与有限差分一致；d50、150 个 prior 时每次调用约 17 ms（硬版本约 2 ms）。
+- smoke test：d10 seed 0 的 F1 0.625（门控 0.516，硬 max-min 0.625）；seed 9 的 F1 0.645（门控 0.625，硬 max-min 0.452）；满足率都是 100%。
+
 ### 之后
 
 - 根据诊断结果，决定是改门控（c、s 的设计，或换路径度量），还是换外层框架（DAGMA 风格）。
@@ -354,3 +387,89 @@ hard 的用时包括算 RESIT order 的时间。
   - 把 λ2 调到最优会缩小 soft 和 hard 的差距，反而更难证明我们方法的优势。
   - 结论 4 中的压缩问题只作为观察记录，不通过调 λ2 来解决。
 - **定稿前把 seed 扩到 20–30 个**，因为目前 10 个 seed 的配对差标准误约 0.03–0.04。
+
+### 2026-12-06 smoothed bottleneck β=50 results (same 15 seeds)
+- Old gate and max-min results were moved to `nonlinear_nocurl_exist_path_pairs_maxmin/`. Comparison script: scratchpad `three_way.py`.
+
+  | | Mean F1 | Mean SHD | Mean time (s) |
+  |---|---|---|---|
+  | gate | 0.649 | 43.2 | 1085 |
+  | max-min | 0.634 | 39.6 | 712 |
+  | b50 | 0.655 | 38.5 | 929 |
+  | RESIT | 0.568 | — | — |
+
+- b50 − gate: dF1 +0.006 ± 0.012 (W/L 8/7), dSHD −4.7.
+- b50 − max-min: dF1 +0.021 ± 0.018. It recovers d20 (+0.057) and d40 (+0.065), but is −0.025 at d50 (0/4).
+- No blow-ups: maxW ≤ 1.2 and edge jumps are small. d50 s1 is 0.580 (gate 0.507, max-min 0.629). Max ρ is still 1e7 (1e9 for d50 s8).
+- **Bias problem:** d50 s2 is satisfied in the continuous constraint (142/142) but only 140/142 after thresholding.
+  - Those pairs reach LSE = 0.2500 exactly at the boundary, while the true bottleneck is 0.1957 < t.
+  - Overestimate 0.054 > margin 0.05.
+  - My earlier +0.022 bound was measured on max-min solutions. When the optimizer uses LSE directly, it exploits the overestimate by spreading weight over many parallel paths, so the bias is larger.
+  - Fix options: β=100; margin ≥ log(m)/β; or a final step that checks/polishes with the hard bottleneck.
+
+### 2026-12-06 decision: one constraint (exact bottleneck) + smoothing AL as the solver
+- Paper theory is defined only on the exact constraint B_ij(W) = max_path min_edge W ≥ t + m (m = 0.05). It has three properties:
+  - exact characterization: B ≥ t ⇔ a path exists after thresholding;
+  - boundedness: B ≤ max W;
+  - unit subgradient.
+- The fixed-β LSE (b50) is rejected as the constraint. It is an upper bound of B, so it can show false feasibility (d50 s2), which would contradict our critique of [1110].
+- Solver: smoothing AL (Chen 2012 Math. Program.; smoothing ALM, e.g. Xu–Ye–Zhang 2015 J. Global Optim. — verify the citation).
+  - Smoothing: soft-max and soft-min (log-sum-exp) at temperature β.
+  - Error: |b^β − B| ≤ (d−1) log d / β. Gradient consistency holds as β → ∞.
+  - β starts at 50 and is multiplied by 10 together with each ρ_i increase, up to β_max = 5000. At d50 the worst-case bound at β_max is 49·log50/5000 ≈ 0.038 < m.
+  - Multiplier update uses the smoothed residual.
+  - All feasibility decisions use the exact B: stall/ρ increase, revive, termination, logging, `continuous_priors_satisfied`.
+  - Termination requires exact feasibility ≤ h_tol and β = β_max. If the exact constraint is already met but β < β_max, β is raised and the problem re-solved.
+- Code: `--bottleneck_beta` (β0) and `--bottleneck_beta_max`. The sh defaults are 50 and 5000, tag `_bottleneck_b50to5000`. al_history records `bottleneck_beta` and `max_violation_smoothed`.
+- Backups in scratchpad: `*.bak_b50fixed`.
+
+### 2026-12-06 smoothing AL (β 50→5000) results, 15 seeds (`nonlinear_nocurl_exist_path_pairs/`, scratchpad `four_way.py`)
+
+| Method | Mean F1 | Mean SHD | Seeds at 100% satisfaction | Median max ρ | Mean time (s) |
+|---|---|---|---|---|---|
+| gate | 0.649 | 43.2 | 15/15 | 1e8 | 1085 |
+| max-min | 0.634 | 39.6 | 15/15 | 1e7 | 712 |
+| b50 fixed | 0.655 | 38.5 | 14/15 | 1e7 | 929 |
+| **anneal** | **0.665** | **37.5** | **15/15** | **1e5** | 1437 |
+| RESIT | 0.568 | — | — | — | — |
+
+- anneal − gate: +0.016 ± 0.011 (W/L 10/5), dSHD −5.7.
+- anneal − max-min: +0.031 ± 0.017 (8/4).
+- anneal − b50: +0.010 ± 0.005 (6/2); d50 4/0.
+- d50 s2 false satisfaction fixed: 100%, F1 0.724.
+- No blow-ups: maxW ≤ 1.2.
+- **Defect:** 3 seeds (d50 s2, d50 s8, d40 s2) end with the smoothed residual at 0 at β_max, but the exact residual is 2e-5 to 1.5e-4 (> h_tol = 1e-8). LSE bias at β = 5000 is about 1e-3, so the smoothed gradient vanishes and ρ climbs to 1e16. That costs about 100 useless solves each (edge set unchanged, lbfgs fails) and marks the run `success = False`. Thresholded satisfaction is still 100% because B ≥ 0.2499 > t. So F1 is unaffected; only time and the success flag are hurt.
+- Proposed fix (principled): termination = smoothed residual ≤ h_tol at β_max, together with the bound sup|b^β − B| ≤ (d−1) log d / β_max < m. This gives a theorem: exact B ≥ t + m − ε_β > t, so every prior survives thresholding. Choose β_max ≥ 2(d−1) log d / m. The exact B is then a reported check only.
+- **Termination changed (2026-12-06).** The AL now solves the smoothed problem.
+  - Stall/ρ, revive, and termination all use the smoothed residual. It stops when β = β_max = 5000 and the smoothed residual ≤ h_tol.
+  - The guarantee comes from (d−1) log d / β_max < m (d50: 0.038 < 0.05).
+  - The exact B is only logged: `max_violation_exact` in al_history, plus the new result field `bottleneck_min_slack_over_threshold` = min(B − t), which should be > 0.
+  - `continuous_priors_satisfied` still uses exact ≤ h_tol, so it can read e.g. 141/142 while every prior holds.
+  - d10 s9 smoke: F1 0.645, 100%, success = True, slack 0.050, 43 s.
+  - The 3 stuck seeds became smoothed-feasible at β_max when ρ was 1e10–1e12, so they should now stop there.
+  - Backup: scratchpad `nonlinear_nocurl.py.bak_exactterm`.
+
+### 2026-12-07 full run: smoothing AL (β 50→5000, smoothed termination), d10–50 × 10 seeds (scratchpad `full_cmp.py`)
+F1 (anneal / gate / RESIT / soft masked):
+
+| d | anneal | gate | RESIT | soft masked |
+|---|---|---|---|---|
+| 10 | 0.712 | 0.710 | 0.713 | 0.687 |
+| 20 | 0.674 | 0.697 | 0.587 | 0.624 |
+| 30 | 0.695 | 0.714 | 0.553 | 0.578 |
+| 40 | 0.700 | 0.700 | 0.502 | 0.480 |
+| 50 | 0.619 | 0.582 | 0.457 | 0.268 |
+
+- **anneal − gate, all 50:** −0.001 ± 0.006 (W/L 22/24, p = 0.60). Tie overall.
+  - d20 −0.024 (1/8, p = 0.03); d30 −0.019 (2/7, n.s.); d50 +0.037 (8/2, p = 0.02), SHD 69 vs 85.
+- **anneal − RESIT:** +0.117 (42/7).
+- **The 15-seed subset** (+0.017 vs gate) overstated the gain: those seeds were picked as gate problem cases (selection / regression to the mean).
+- **Mechanism:** anneal adds fewer edges than gate (nnz d50 86 vs 105; d20 26.0 vs 27.3). Gate's walk series strengthens many edges, while bottleneck strengthens only the path edges.
+  - At d20/30, gate's extra edges are mostly TP: TPR +0.03, same FDR.
+  - At d50 they are mostly FP: FDR 0.42 vs 0.33.
+- **Robustness (anneal):**
+  - 50/50 success; 100% satisfaction; min slack B − t ≥ 0.0497.
+  - 0 blow-ups (gate 1).
+  - No ρ cap: the 3 previously stuck seeds now finish at ρ 1e7–1e8.
+- **Not solved:** median max ρ is still 1e6–1e8. The smoothed termination at h_tol = 1e-8 brings it back.
+- **Time:** anneal is about 1.3–1.7× gate (d50 3798 vs 2882 s). Plus RESIT order time (d50 about 1060 s for full RESIT); not yet in the totals.

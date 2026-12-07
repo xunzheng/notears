@@ -46,18 +46,25 @@ wait_for_one() {
     return 0
 }
 
-# Default to the matched comparison at d=30.
+# Full run: d10-d50 x seeds 0-9 (50 jobs).
 SEEDS=({0..9})
-# NODE_COUNTS=(10 20 30 40 50)
-NODE_COUNTS=(20 30 50)  # d10 n1000 lambda2=0.01 done (init + resit orders)
+NODE_COUNTS=(10 20 30 40 50)
 # Optional explicit "d:seed" list. When non-empty it replaces the
-# SEEDS x NODE_COUNTS grid. Small-graph revive checks used:
-# "10:0" "10:1" "10:2" "10:4" "20:3" "20:7" "20:9"
+# SEEDS x NODE_COUNTS grid. Earlier test sets (kept for reference):
+#   bottleneck test cases (2026-12-05, from the gate runs):
+#   "50:1" "50:8" "50:9" "50:2" "40:5" "40:8" "40:2" "30:2" "30:8"
+#   "20:3" "20:7" "10:0" "10:9" "10:6" "10:2"
+#   small-graph revive checks: "10:0" "10:1" "10:2" "10:4" "20:3" "20:7" "20:9"
 RUN_PAIRS=()
+# Run order: the three seeds that stalled at rho 1e16 under the old exact-B
+# termination first (check the new smoothed termination early), then the rest
+# longest first (d50 -> d10) so the batch finishes sooner.
+FIRST_PAIRS=("50:2" "50:8" "40:2")
 if (( ${#RUN_PAIRS[@]} == 0 )); then
-    for seed in "${SEEDS[@]}"; do
-        for d in "${NODE_COUNTS[@]}"; do
-            RUN_PAIRS+=("${d}:${seed}")
+    RUN_PAIRS=("${FIRST_PAIRS[@]}")
+    for d in $(printf '%s\n' "${NODE_COUNTS[@]}" | sort -rn); do
+        for seed in "${SEEDS[@]}"; do
+            [[ " ${FIRST_PAIRS[*]} " == *" ${d}:${seed} "* ]] || RUN_PAIRS+=("${d}:${seed}")
         done
     done
 fi
@@ -86,8 +93,22 @@ PRIOR_TYPES=(
     # mix
 )
 PRIOR_RATES=(0.5)
-# Exist-path strength: expm (softplus + expm, nofloor) or gate ((I-G)^-1 - I).
-PATH_MEASURE="${PATH_MEASURE:-gate}"
+# Exist-path strength:
+#   bottleneck: B_ij = max over paths of the min edge W (widest path, exact
+#               "path survives thresholding"); constraint B_ij >= epsilon with
+#               epsilon = threshold 0.2 + margin 0.05.
+#   gate:       (I-G)^-1 - I with gated edges (previous main version).
+#   expm:       softplus + expm, nofloor.
+PATH_MEASURE="${PATH_MEASURE:-bottleneck}"
+# bottleneck only. The constraint is always the exact bottleneck B >= epsilon.
+# BOTTLENECK_BETA=0: solve it directly (tagged _bottleneck).
+# BOTTLENECK_BETA>0: smoothing AL - the solver uses the log-sum-exp smoothing
+# (soft max and soft min) starting at this beta, beta x10 with rho up to
+# BOTTLENECK_BETA_MAX; stops at beta_max with smoothed residuals <= h_tol.
+# (d-1)log(d)/beta_max < margin 0.05 (true for 5000 at d <= 50) guarantees the
+# exact B > threshold (tagged _bottleneck_b<beta>to<beta_max>).
+BOTTLENECK_BETA="${BOTTLENECK_BETA:-50}"
+BOTTLENECK_BETA_MAX="${BOTTLENECK_BETA_MAX:-5000}"
 GATE_SHARPNESS="${GATE_SHARPNESS:-100}"
 # Gate switch point c (> derivative threshold 0.2 so sub-threshold edges give G ~ 0).
 GATE_CENTER="${GATE_CENTER:-0.25}"
@@ -96,6 +117,9 @@ REVIVE_DEAD_TARGETS="${REVIVE_DEAD_TARGETS:-1}"
 if [[ "${PATH_MEASURE}" == gate ]]; then
     # R counts gated paths (each on-edge ~1), so require nearly one full path.
     EPSILONS=(0.9)
+elif [[ "${PATH_MEASURE}" == bottleneck ]]; then
+    # Weakest edge of the best path >= threshold 0.2 + margin 0.05.
+    EPSILONS=(0.25)
 else
     EPSILONS=(0.05)
 fi
@@ -131,6 +155,12 @@ RESIT_MAX_DEPTH=4
 if [[ "${PATH_MEASURE}" == gate ]]; then
     extra_args+=(--gate_sharpness "${GATE_SHARPNESS}" --gate_center "${GATE_CENTER}")
     measure_tag="_gate_s${GATE_SHARPNESS}_c${GATE_CENTER}"
+elif [[ "${PATH_MEASURE}" == bottleneck ]]; then
+    measure_tag="_bottleneck"
+    if [[ "${BOTTLENECK_BETA}" != 0 ]]; then
+        extra_args+=(--bottleneck_beta "${BOTTLENECK_BETA}" --bottleneck_beta_max "${BOTTLENECK_BETA_MAX}")
+        measure_tag+="_b${BOTTLENECK_BETA}to${BOTTLENECK_BETA_MAX}"
+    fi
 fi
 if [[ "${REVIVE_DEAD_TARGETS}" == 1 ]]; then
     extra_args+=(--revive_dead_targets)

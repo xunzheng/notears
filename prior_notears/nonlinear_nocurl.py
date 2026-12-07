@@ -18,13 +18,158 @@ from prior_notears.nonlinear_order_init import (
 from prior_notears.repair_nocurl_order import repair_p0
 
 
+PATH_MEASURES = ("expm", "gate", "bottleneck")
+
+
+def _bottleneck_paths(W, w_thres, path_pairs, coefficient=None):
+    """Max-min (widest) path strength B_ij = max_{paths i~>j} min_{edges} W_ab.
+
+    B_ij >= t holds iff j is reachable from i in the graph thresholded at t, so
+    the constraint B_ij >= epsilon (epsilon = t + margin) states path existence
+    exactly, for any d and any number of weak edges (a max, not a sum, so weak
+    paths never add up, and walks around cycles never beat simple paths).
+    Computed by dynamic programming in a topological order of the support of
+    W, which the fixed NoCurl order keeps acyclic. B is piecewise linear: its
+    (sub)gradient is 1 on the bottleneck edge of the maximizing path and 0
+    elsewhere, independent of the path length and of the other edges.
+    w_thres is unused (same interface as the other exist-path measures).
+    """
+    W = np.abs(np.asarray(W, dtype=float))
+    if len(path_pairs) == 0:
+        return np.empty(0) if coefficient is None else (np.empty(0), np.zeros(W.size))
+    d = len(W)
+    support = W > 0
+    # Kahn's algorithm on the support.
+    indegree = support.sum(axis=0)
+    ready = list(np.flatnonzero(indegree == 0))
+    order = []
+    while ready:
+        u = ready.pop()
+        order.append(u)
+        for v in np.flatnonzero(support[u]):
+            indegree[v] -= 1
+            if indegree[v] == 0:
+                ready.append(v)
+    if len(order) < d:
+        raise ValueError("Bottleneck path strength needs an acyclic support (fixed order)")
+    sources = sorted({int(i) for i, _ in path_pairs})
+    row = {s: k for k, s in enumerate(sources)}
+    rows = np.arange(len(sources))
+    strength = np.zeros((len(sources), d))
+    strength[rows, sources] = np.inf
+    bottleneck = np.full((len(sources), d, 2), -1, dtype=int)
+    for v in order:
+        parents = np.flatnonzero(support[:, v])
+        if not parents.size:
+            continue
+        candidates = np.minimum(strength[:, parents], W[parents, v][None, :])
+        best_index = candidates.argmax(axis=1)
+        best = candidates[rows, best_index]
+        better = best > strength[:, v]
+        if not better.any():
+            continue
+        parent = parents[best_index]
+        # The new edge (parent, v) is the bottleneck iff it is not stronger
+        # than the best path into the parent.
+        edge_is_bottleneck = W[parent, v] <= strength[rows, parent]
+        new_bottleneck = np.where(edge_is_bottleneck[:, None],
+                                  np.stack([parent, np.full_like(parent, v)], axis=1),
+                                  bottleneck[rows, parent])
+        strength[better, v] = best[better]
+        bottleneck[better, v] = new_bottleneck[better]
+    values = np.array([strength[row[int(i)], int(j)] for i, j in path_pairs])
+    if coefficient is None:
+        return values
+    gradient = np.zeros_like(W)
+    for k, (i, j) in enumerate(path_pairs):
+        a, b = bottleneck[row[int(i)], int(j)]
+        if values[k] > 0 and a >= 0:
+            gradient[a, b] += coefficient[k]
+    return values, gradient.reshape(-1)
+
+
+def _soft_bottleneck_paths(W, w_thres, path_pairs, coefficient=None, beta=50.0):
+    """Smoothing of the bottleneck path strength (used only by the solver).
+
+    Same dynamic programme as _bottleneck_paths with both max and min replaced
+    by log-sum-exp at temperature beta:
+        m_uv = -(1/beta) log(exp(-beta b_u) + exp(-beta W_uv))   (soft-min)
+        b_v  =  (1/beta) log sum_u exp(beta m_uv)                  (soft-max)
+    Each node errs by at most log(#parents)/beta (max, upwards) or log(2)/beta
+    (min, downwards), so |b - B| <= (d-1) log(d)/beta -> 0 as beta -> inf.
+    It is NOT a valid feasibility certificate at finite beta (it can
+    overestimate B); the AL checks feasibility with the exact
+    _bottleneck_paths and anneals beta upward.
+    """
+    W = np.abs(np.asarray(W, dtype=float))
+    if len(path_pairs) == 0:
+        return np.empty(0) if coefficient is None else (np.empty(0), np.zeros(W.size))
+    d = len(W)
+    support = W > 0
+    indegree = support.sum(axis=0)
+    ready = list(np.flatnonzero(indegree == 0))
+    order = []
+    while ready:
+        u = ready.pop()
+        order.append(u)
+        for v in np.flatnonzero(support[u]):
+            indegree[v] -= 1
+            if indegree[v] == 0:
+                ready.append(v)
+    if len(order) < d:
+        raise ValueError("Bottleneck path strength needs an acyclic support (fixed order)")
+    sources = sorted({int(i) for i, _ in path_pairs})
+    row = {s: k for k, s in enumerate(sources)}
+    weights = torch.tensor(W, dtype=torch.float64, requires_grad=coefficient is not None)
+    is_source = torch.tensor(np.arange(d)[None, :] == np.array(sources)[:, None])
+    minus_inf = torch.full((len(sources),), -np.inf, dtype=torch.float64)
+    plus_inf = torch.full((len(sources),), np.inf, dtype=torch.float64)
+    strength = {}
+    for v in order:
+        parents = np.flatnonzero(support[:, v])
+        if parents.size:
+            incoming = torch.stack([strength[int(u)] for u in parents], dim=1)
+            edge = weights[parents, v][None, :].expand_as(incoming)
+            # Soft-min on finite strengths; sources (+inf) give exactly W_uv,
+            # unreachable parents (-inf) stay -inf. Infinite entries are
+            # swapped for finite ones first so no NaN gradients leak.
+            finite = torch.where(torch.isfinite(incoming), incoming, edge)
+            soft_min = -torch.logsumexp(torch.stack((-beta * finite, -beta * edge)), dim=0) / beta
+            candidates = torch.where(torch.isposinf(incoming), edge, soft_min)
+            candidates = torch.where(torch.isneginf(incoming),
+                                     torch.full_like(candidates, -np.inf), candidates)
+            unreachable = torch.isneginf(candidates).all(dim=1)
+            safe = torch.where(unreachable[:, None], torch.zeros_like(candidates), candidates)
+            column = torch.where(unreachable, minus_inf,
+                                 torch.logsumexp(beta * safe, dim=1) / beta)
+        else:
+            column = minus_inf
+        strength[int(v)] = torch.where(is_source[:, v], plus_inf, column)
+    values = torch.stack([strength[int(j)][row[int(i)]] for i, j in path_pairs])
+    reachable = torch.isfinite(values)
+    values_np = torch.where(reachable, values, torch.zeros_like(values)).detach().numpy()
+    if coefficient is None:
+        return values_np
+    coefficient = torch.as_tensor(np.asarray(coefficient, dtype=float))
+    objective = (coefficient[reachable] * values[reachable]).sum()
+    if objective.requires_grad:
+        objective.backward()
+        gradient = weights.grad.numpy()
+    else:
+        gradient = np.zeros_like(W)
+    return values_np, gradient.reshape(-1).copy()
+
+
 class _PriorConstraints:
     """Reuse the linear NoCurl residuals and weighted adjacency gradients."""
 
     def __init__(self, priors, threshold, epsilon, sharpness, compare,
-                 path_measure="expm", gate_sharpness=100.0, gate_center=None):
+                 path_measure="expm", gate_sharpness=100.0, gate_center=None,
+                 bottleneck_beta=0.0):
         self.threshold = threshold
         self.epsilon = epsilon
+        self.bottleneck_beta = float(bottleneck_beta)
+        self.smoothed = path_measure == "bottleneck" and not compare and bottleneck_beta > 0
         equalities = [
             (linear_nocurl._forbid_edges, "forbid_edge_pairs"),
             (linear_nocurl._forbid_paths, "forbid_path_pairs"),
@@ -43,6 +188,12 @@ class _PriorConstraints:
                 (partial(_gate_paths, gate_sharpness=gate_sharpness, gate_center=gate_center),
                  "exist_path_pairs")
             )
+        elif path_measure == "bottleneck":
+            # The constraint is the exact bottleneck B >= epsilon. With
+            # bottleneck_beta > 0 the solver works on its log-sum-exp smoothing
+            # at the current self.bottleneck_beta (annealed by the AL), while
+            # residuals(exact=True) always evaluates the exact B.
+            inequalities.append((self._bottleneck_measure, "exist_path_pairs"))
         else:
             inequalities.append(
                 (partial(linear_nocurl._exist_paths, sharpness=sharpness, nofloor=True), "exist_path_pairs")
@@ -53,10 +204,20 @@ class _PriorConstraints:
             for fn, key in inequalities if len(priors.get(key, []))
         ]
 
-    def residuals(self, weights):
+    def _bottleneck_measure(self, W, w_thres, path_pairs, coefficient=None, exact=False):
+        if exact or self.bottleneck_beta <= 0:
+            return _bottleneck_paths(W, w_thres, path_pairs, coefficient)
+        return _soft_bottleneck_paths(W, w_thres, path_pairs, coefficient,
+                                      beta=self.bottleneck_beta)
+
+    def residuals(self, weights, exact=False):
+        """Residuals of the solver's (possibly smoothed) measure; exact=True
+        evaluates the true constraints (exact bottleneck) for feasibility."""
         equalities = [fn(weights, pairs) for fn, pairs in self.equalities]
         inequalities = [
-            self.epsilon - fn(weights, self.threshold, pairs)
+            self.epsilon - (fn(weights, self.threshold, pairs, exact=True)
+                            if exact and fn == self._bottleneck_measure
+                            else fn(weights, self.threshold, pairs))
             for fn, pairs in self.inequalities
         ]
         return (
@@ -144,17 +305,37 @@ class _NoCurlMLP(NotearsMLP):
 
 
 def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
-                w_threshold, sharpness, epsilon, compare, max_iter, h_tol, rho_max,
+                w_threshold, sharpness, epsilon, compare, max_iter, h_tol, rho_max, prior_tol=None,
                 path_measure="expm", gate_sharpness=100.0, gate_center=None,
+                bottleneck_beta=0.0, bottleneck_beta_max=None,
                 revive_dead_targets=False, revive_tol=1e-3, revive_counts=None,
                 loss_type="l2", penalty="l1", mcp_delta=0.2):
     constraints = _PriorConstraints(priors, w_threshold, epsilon, sharpness, compare,
-                                    path_measure, gate_sharpness, gate_center)
+                                    path_measure, gate_sharpness, gate_center,
+                                    bottleneck_beta)
     hard = op == "hard" and bool(constraints.equalities or constraints.inequalities)
     data_loss = data_loss_for(loss_type)
     alpha = np.zeros(sum(len(pairs) for _, pairs in constraints.equalities))
     beta = np.zeros(sum(len(pairs) for _, pairs in constraints.inequalities))
     rho_e = rho_i = 1.0
+    # Smoothing AL: the AL solves the smoothed problem at the current beta
+    # (all decisions use the smoothed residuals); beta grows x10 with rho_i,
+    # and while the smoothed constraints are met, up to beta_max. It stops when
+    # beta = beta_max and the smoothed residuals are <= prior_tol. Since
+    # |b^beta - B| <= (d-1) log(d) / beta_max < epsilon - threshold (beta_max =
+    # 5000 for d <= 50), the exact B then exceeds the threshold, i.e. every
+    # path survives thresholding (with prior_tol: need bound + prior_tol < margin).
+    # The exact B is only logged.
+    tol_i = h_tol if prior_tol is None else prior_tol
+    beta_max = (constraints.bottleneck_beta if bottleneck_beta_max is None
+                else max(float(bottleneck_beta_max), constraints.bottleneck_beta))
+
+    def raise_beta():
+        if constraints.smoothed and constraints.bottleneck_beta < beta_max:
+            constraints.bottleneck_beta = min(10 * constraints.bottleneck_beta, beta_max)
+            return True
+        return False
+
     optimizer = LBFGSBScipy(model.parameters())
 
     def closure():
@@ -204,7 +385,7 @@ def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
         """Re-initialize targets of violated constraints whose MLP collapsed."""
         if not revive_dead_targets or not inequality_targets.size:
             return []
-        violated = np.unique(inequality_targets[c_i > h_tol])
+        violated = np.unique(inequality_targets[c_i > tol_i])
         nodes = [
             int(j) for j in violated
             if weights[:, j].max(initial=0.0) < revive_tol and (int(j), rho) not in revived_at
@@ -228,24 +409,33 @@ def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
         while True:
             solution = optimizer.step(closure, finite_retry=True)
             weights = adjacency_matrix()
+            # c_i: residuals of the problem the AL solves (smoothed at the
+            # current beta); c_i_exact: exact bottleneck, logged only.
             c_e, c_i = constraints.residuals(weights)
+            c_i_exact = constraints.residuals(weights, exact=True)[1] if constraints.smoothed else c_i
             abs_e = np.abs(c_e)
             positive_i = np.maximum(c_i, 0.0)
             norm_e, norm_i = np.linalg.norm(abs_e), np.linalg.norm(positive_i)
             max_e, max_i = abs_e.max(initial=0.0), positive_i.max(initial=0.0)
             history.append({
                 "outer": outer, "rho_e": rho_e, "rho_i": rho_i,
-                "violated": int(np.count_nonzero(abs_e > h_tol) + np.count_nonzero(positive_i > h_tol)),
+                "violated": int(np.count_nonzero(abs_e > h_tol) + np.count_nonzero(positive_i > tol_i)),
                 "max_violation": float(max(max_e, max_i)),
                 "max_edge_strength": float(weights.max(initial=0.0)),
                 "num_edges": int(np.count_nonzero(weights >= w_threshold)),
                 "lbfgs_success": bool(solution.success),
+                "bottleneck_beta": constraints.bottleneck_beta if constraints.smoothed else None,
+                "max_violation_exact": (float(np.maximum(c_i_exact, 0.0).max(initial=0.0))
+                                        if constraints.smoothed else None),
             })
             print("AL outer={outer} rho_i={rho_i:.0e} violated={violated} "
                   "max_violation={max_violation:.3g} max_W={max_edge_strength:.2f} "
-                  "edges={num_edges}".format(**history[-1]), flush=True)
+                  "edges={num_edges}".format(**history[-1])
+                  + (f" beta={constraints.bottleneck_beta:.0e} exact_max_violation="
+                     f"{history[-1]['max_violation_exact']:.3g}" if constraints.smoothed else ""),
+                  flush=True)
             increase_e = max_e > h_tol and norm_e > 0.25 * previous_e and rho_e < rho_max
-            stalled_i = max_i > h_tol and norm_i > 0.25 * previous_i
+            stalled_i = max_i > tol_i and norm_i > 0.25 * previous_i
             # The AL is about to raise rho_i because the inequalities stalled.
             # A collapsed target gets no gradient from its constraints, so a
             # larger rho alone cannot help: first restart such nodes once at
@@ -261,9 +451,13 @@ def _fit_nocurl(model, data, priors, *, op, tau, lambda1, lambda2,
                 rho_e = min(10 * rho_e, rho_max)
             if increase_i:
                 rho_i = min(10 * rho_i, rho_max)
-        if max(max_e, max_i) <= h_tol:
-            converged = bool(solution.success)
-            break
+                raise_beta()
+        if max_e <= h_tol and max_i <= tol_i:
+            # Feasible for the current smoothing: stop once beta = beta_max,
+            # otherwise sharpen it and re-solve at the same rho.
+            if not raise_beta():
+                converged = bool(solution.success)
+                break
         previous_e, previous_i = norm_e, norm_i
         alpha += rho_e * c_e
         beta = np.maximum(beta + rho_i * c_i, 0.0)
@@ -274,8 +468,9 @@ def notears_nonlinear(
     X, prior_knowledge=None, *, w_threshold=0.3, dims=None, bias=True, op="hard",
     lambda1=0.035, lambda2=0.01, tau=1.0,
     sharpness=50.0, epsilon=0.1, compare=False,
-    path_measure="expm", gate_sharpness=100.0, gate_center=None,
-    max_iter=100, h_tol=1e-8, rho_max=1e16, weight_bound=None,
+    path_measure="expm", gate_sharpness=100.0, gate_center=None, bottleneck_beta=0.0,
+    bottleneck_beta_max=None, max_iter=100, h_tol=1e-8, prior_tol=None, rho_max=1e16,
+    weight_bound=None,
     revive_dead_targets=False, revive_tol=1e-3, loss_type="l2",
     penalty="l1", mcp_delta=0.2,
     order=None, theta_init="order_fit", init_seed=None,
@@ -298,14 +493,23 @@ def notears_nonlinear(
         raise ValueError("X must be a finite, nonempty sample-by-node matrix")
     if op not in ("soft", "hard"):
         raise ValueError("op must be 'soft' or 'hard'")
-    if path_measure not in ("expm", "gate"):
-        raise ValueError("path_measure must be 'expm' or 'gate'")
+    if path_measure not in PATH_MEASURES:
+        raise ValueError(f"path_measure must be one of {PATH_MEASURES}")
+    if path_measure == "bottleneck" and op != "hard":
+        raise ValueError("path_measure='bottleneck' needs the fixed order of op='hard'")
+    if not np.isfinite(bottleneck_beta) or bottleneck_beta < 0:
+        raise ValueError("bottleneck_beta must be finite and nonnegative (0 = hard max)")
+    if bottleneck_beta_max is not None and (not np.isfinite(bottleneck_beta_max)
+                                            or bottleneck_beta_max < bottleneck_beta):
+        raise ValueError("bottleneck_beta_max must be finite and >= bottleneck_beta")
     if gate_center is not None and (not np.isfinite(gate_center) or gate_center <= 0):
         raise ValueError("gate_center must be positive and finite")
     if not np.isfinite(w_threshold) or w_threshold < 0:
         raise ValueError("The derivative threshold must be finite and nonnegative")
     if max_iter < 1 or not np.isfinite(h_tol) or h_tol < 0 or not np.isfinite(rho_max) or rho_max < 1:
         raise ValueError("Invalid iteration limit, feasibility tolerance, or rho limit")
+    if prior_tol is not None and (not np.isfinite(prior_tol) or prior_tol < 0):
+        raise ValueError("prior_tol must be finite and nonnegative")
     if weight_bound is not None and (not np.isfinite(weight_bound) or weight_bound <= 0):
         raise ValueError("weight_bound must be positive and finite")
     d = data.shape[1]
@@ -322,9 +526,11 @@ def notears_nonlinear(
     required_order = [*priors.get("exist_edge_pairs", []), *exist_paths]
     fit_kwargs = dict(op=op, tau=tau, lambda1=lambda1, lambda2=lambda2,
                       w_threshold=w_threshold, sharpness=sharpness, epsilon=epsilon,
-                      compare=compare, max_iter=max_iter, h_tol=h_tol, rho_max=rho_max,
+                      compare=compare, max_iter=max_iter, h_tol=h_tol, prior_tol=prior_tol,
+                      rho_max=rho_max,
                       path_measure=path_measure, gate_sharpness=gate_sharpness,
-                      gate_center=gate_center, loss_type=loss_type,
+                      gate_center=gate_center, bottleneck_beta=bottleneck_beta,
+                      bottleneck_beta_max=bottleneck_beta_max, loss_type=loss_type,
                       penalty=penalty, mcp_delta=mcp_delta)
 
     # ---- Step 1: causal order -------------------------------------------
@@ -424,8 +630,9 @@ def notears_nonlinear(
         success = success and satisfied == sum(len(pairs) for pairs in priors.values())
     if return_initialization:
         constraints = _PriorConstraints(priors, w_threshold, epsilon, sharpness, compare,
-                                        path_measure, gate_sharpness, gate_center)
-        c_e, c_i = constraints.residuals(unthresholded)
+                                        path_measure, gate_sharpness, gate_center,
+                                        bottleneck_beta)
+        c_e, c_i = constraints.residuals(unthresholded, exact=True)
         with torch.no_grad():
             prediction = predict_and_derivative_adjacency(model, data)[0]
             nll_train = nv_loglik_loss(prediction, data).item()
@@ -465,6 +672,11 @@ def notears_nonlinear(
                 np.count_nonzero(np.abs(c_e) <= h_tol) + np.count_nonzero(c_i <= h_tol)
             ),
             "continuous_priors_total": np.asarray(c_e.size + c_i.size),
+            # Bottleneck: min over priors of exact B_ij - threshold (> 0 means
+            # every prior path survives thresholding; guaranteed by the bound).
+            "bottleneck_min_slack_over_threshold": (
+                float(epsilon - c_i.max() - w_threshold)
+                if path_measure == "bottleneck" and c_i.size else None),
             "dead_prior_targets": np.asarray(dead_targets, dtype=int),
             "revived_prior_targets": np.asarray(revived, dtype=int),
             "revive_counts": {str(j): n for j, n in sorted(revive_counts.items())},
@@ -490,9 +702,21 @@ def main():
 
     parser = experiment_parser(__doc__, lambda1_default=0.035)
     parser.add_argument("--op", choices=("soft", "hard"), default="hard")
-    parser.add_argument("--path_measure", choices=("expm", "gate"), default="expm",
-                        help="exist-path strength: expm(softplus) or gated (I-G)^-1 - I")
+    parser.add_argument("--path_measure", choices=PATH_MEASURES, default="expm",
+                        help="exist-path strength: expm(softplus), gated (I-G)^-1 - I, or "
+                             "bottleneck (max over paths of the min edge; use epsilon = "
+                             "threshold + margin, e.g. 0.25)")
     parser.add_argument("--gate_sharpness", type=float, default=100.0)
+    parser.add_argument("--bottleneck_beta", type=float, default=0.0,
+                        help="bottleneck only: 0 = solve the exact bottleneck directly; > 0 = "
+                             "smoothing AL starting at this log-sum-exp temperature")
+    parser.add_argument("--prior_tol", type=float, default=None,
+                        help="AL feasibility tolerance of the exist-path inequalities "
+                             "(default: h_tol = 1e-8); bottleneck guarantee needs "
+                             "(d-1)log(d)/beta_max + prior_tol < epsilon - threshold")
+    parser.add_argument("--bottleneck_beta_max", type=float, default=None,
+                        help="bottleneck smoothing: beta grows x10 with rho up to this value "
+                             "(default: keep beta fixed); feasibility always uses the exact B")
     parser.add_argument("--gate_center", type=float, default=None,
                         help="gate switch point c (default: the derivative threshold t)")
     parser.add_argument("--revive_dead_targets", action="store_true",
@@ -532,6 +756,8 @@ def main():
         tau=args.tau, epsilon=args.epsilon, w_threshold=args.w_threshold,
         compare=args.compare, path_measure=args.path_measure,
         gate_sharpness=args.gate_sharpness, gate_center=args.gate_center,
+        bottleneck_beta=args.bottleneck_beta, bottleneck_beta_max=args.bottleneck_beta_max,
+        prior_tol=args.prior_tol,
         revive_dead_targets=args.revive_dead_targets, revive_tol=args.revive_tol,
         loss_type=args.loss_type, penalty=args.penalty, mcp_delta=args.mcp_delta,
         order=order, theta_init=args.theta_init, init_seed=args.seed,
@@ -557,8 +783,13 @@ def main():
         "epsilon": args.epsilon,
         "compare": args.compare,
         "path_measure": args.path_measure,
-        "gate_sharpness": args.gate_sharpness,
-        "gate_center": args.w_threshold if args.gate_center is None else args.gate_center,
+        "gate_sharpness": args.gate_sharpness if args.path_measure == "gate" else None,
+        "gate_center": ((args.w_threshold if args.gate_center is None else args.gate_center)
+                        if args.path_measure == "gate" else None),
+        "bottleneck_beta": args.bottleneck_beta if args.path_measure == "bottleneck" else None,
+        "prior_tol": args.prior_tol,
+        "bottleneck_beta_max": (args.bottleneck_beta_max if args.path_measure == "bottleneck"
+                                else None),
         "revive_dead_targets": args.revive_dead_targets,
         "revive_tol": args.revive_tol,
         "edge_strength": "rms_input_derivative",
